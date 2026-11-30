@@ -178,6 +178,9 @@ impl Contract {
 
     /// Replaces a pending UTXO withdrawal with a new transaction built from `output`.
     ///
+    /// On Zcash this only increases the expiry height: the fee and the outputs (transparent and
+    /// Orchard) must stay the same as in the original transaction.
+    ///
     /// `chain_specific_data` is passed through to the connector as is. For Zcash it holds
     /// `{ orchard_bundle_bytes, expiry_height }`: withdrawals with an Orchard bundle must supply
     /// a freshly built bundle here, because the connector does not carry the original bundle
