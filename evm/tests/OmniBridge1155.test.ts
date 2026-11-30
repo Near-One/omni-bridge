@@ -3,7 +3,7 @@ import { expect } from "chai"
 import type { BigNumberish } from "ethers"
 import { ethers, upgrades } from "hardhat"
 import type { BridgeToken, OmniBridge, TestERC1155 } from "../typechain-types"
-import { depositSignature, testWallet } from "./helpers/signatures"
+import { FIN_TRANSFER, depositSignature, testWallet } from "./helpers/signatures"
 
 type OmniBridge1155 = OmniBridge & {
   forceSetMultiToken(
@@ -116,7 +116,7 @@ describe("OmniBridge ERC1155", () => {
 
     const { signature, payload } = depositSignature(deterministic, await recipient.getAddress())
 
-    await expect(bridge.finTransfer(signature, payload))
+    await expect(bridge[FIN_TRANSFER](signature, payload))
       .to.emit(bridge, "FinTransfer")
       .withArgs(
         payload.originChain,
