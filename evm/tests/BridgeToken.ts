@@ -3,7 +3,13 @@ import type { BridgeToken, OmniBridge, TestBridgeToken } from "../typechain-type
 import type { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signers"
 import { expect } from "chai"
 import { ethers, upgrades } from "hardhat"
-import { depositSignature, metadataSignature, testWallet } from "./helpers/signatures"
+import {
+  FIN_TRANSFER,
+  FIN_TRANSFER_LEGACY,
+  depositSignature,
+  metadataSignature,
+  testWallet,
+} from "./helpers/signatures"
 
 const PauseMode = {
   UnpausedAll: 0,
@@ -110,7 +116,7 @@ describe("BridgeToken", () => {
 
     const { signature, payload } = await depositSignature(tokenProxyAddress, user1.address)
 
-    await expect(OmniBridge.finTransfer(signature, payload))
+    await expect(OmniBridge[FIN_TRANSFER](signature, payload))
       .to.emit(OmniBridge, "FinTransfer")
       .withArgs(
         payload.destinationNonce,
@@ -126,6 +132,29 @@ describe("BridgeToken", () => {
     )
   })
 
+  it("can fin transfer with legacy payload", async () => {
+    const { token, tokenProxyAddress } = await createToken(wrappedNearId)
+    const { signature, payload } = await depositSignature(tokenProxyAddress, user1.address)
+    const { message: _, ...legacyPayload } = payload
+
+    await expect(OmniBridge[FIN_TRANSFER_LEGACY](signature, legacyPayload))
+      .to.emit(OmniBridge, "FinTransfer")
+      .withArgs(
+        payload.originChain,
+        payload.originNonce,
+        tokenProxyAddress,
+        payload.amount,
+        payload.recipient,
+        payload.feeRecipient,
+      )
+    expect(await token.balanceOf(payload.recipient)).to.be.equal(payload.amount)
+
+    await expect(OmniBridge[FIN_TRANSFER](signature, payload)).to.be.revertedWithCustomError(
+      OmniBridge,
+      "NonceAlreadyUsed",
+    )
+  })
+
   it("can't fin transfer if the contract is paused", async () => {
     await createToken(wrappedNearId)
     const tokenProxyAddress = await OmniBridge.nearToEthToken(wrappedNearId)
@@ -136,7 +165,9 @@ describe("BridgeToken", () => {
 
     const { signature, payload } = depositSignature(tokenProxyAddress, user1.address)
 
-    await expect(OmniBridge.finTransfer(signature, payload)).to.be.revertedWith("Pausable: paused")
+    await expect(OmniBridge[FIN_TRANSFER](signature, payload)).to.be.revertedWith(
+      "Pausable: paused",
+    )
   })
 
   it("can't fin transfer twice with the same signature", async () => {
@@ -144,9 +175,9 @@ describe("BridgeToken", () => {
     const tokenProxyAddress = await OmniBridge.nearToEthToken(wrappedNearId)
 
     const { signature, payload } = depositSignature(tokenProxyAddress, user1.address)
-    await OmniBridge.finTransfer(signature, payload)
+    await OmniBridge[FIN_TRANSFER](signature, payload)
 
-    await expect(OmniBridge.finTransfer(signature, payload)).to.be.revertedWithCustomError(
+    await expect(OmniBridge[FIN_TRANSFER](signature, payload)).to.be.revertedWithCustomError(
       OmniBridge,
       "NonceAlreadyUsed",
     )
@@ -159,7 +190,7 @@ describe("BridgeToken", () => {
     const { signature, payload } = depositSignature(tokenProxyAddress, user1.address)
     payload.amount = 100000
 
-    await expect(OmniBridge.finTransfer(signature, payload)).to.be.revertedWithCustomError(
+    await expect(OmniBridge[FIN_TRANSFER](signature, payload)).to.be.revertedWithCustomError(
       OmniBridge,
       "InvalidSignature",
     )
@@ -172,7 +203,7 @@ describe("BridgeToken", () => {
     const { signature, payload } = depositSignature(tokenProxyAddress, user1.address)
     payload.destinationNonce = 99
 
-    await expect(OmniBridge.finTransfer(signature, payload)).to.be.revertedWithCustomError(
+    await expect(OmniBridge[FIN_TRANSFER](signature, payload)).to.be.revertedWithCustomError(
       OmniBridge,
       "InvalidSignature",
     )
@@ -186,7 +217,7 @@ describe("BridgeToken", () => {
     const tokenProxyAddress = await OmniBridge.nearToEthToken("test-token.testnet")
     payload.tokenAddress = tokenProxyAddress
 
-    await expect(OmniBridge.finTransfer(signature, payload)).to.be.revertedWithCustomError(
+    await expect(OmniBridge[FIN_TRANSFER](signature, payload)).to.be.revertedWithCustomError(
       OmniBridge,
       "InvalidSignature",
     )
@@ -199,7 +230,7 @@ describe("BridgeToken", () => {
     const { signature, payload } = depositSignature(tokenProxyAddress, user1.address)
     payload.recipient = user2.address
 
-    await expect(OmniBridge.finTransfer(signature, payload)).to.be.revertedWithCustomError(
+    await expect(OmniBridge[FIN_TRANSFER](signature, payload)).to.be.revertedWithCustomError(
       OmniBridge,
       "InvalidSignature",
     )
@@ -212,7 +243,7 @@ describe("BridgeToken", () => {
     const { signature, payload } = depositSignature(wrappedNearTokenAddress, user1.address)
     payload.feeRecipient = "testrecipient.near"
 
-    await expect(OmniBridge.finTransfer(signature, payload)).to.be.revertedWithCustomError(
+    await expect(OmniBridge[FIN_TRANSFER](signature, payload)).to.be.revertedWithCustomError(
       OmniBridge,
       "InvalidSignature",
     )
@@ -223,7 +254,7 @@ describe("BridgeToken", () => {
     const tokenProxyAddress = await token.getAddress()
 
     const { signature, payload } = await depositSignature(tokenProxyAddress, user1.address)
-    await OmniBridge.finTransfer(signature, payload)
+    await OmniBridge[FIN_TRANSFER](signature, payload)
 
     const recipient = "testrecipient.near"
     const fee = 0
@@ -250,7 +281,7 @@ describe("BridgeToken", () => {
     const tokenProxyAddress = await OmniBridge.nearToEthToken(wrappedNearId)
 
     const { signature, payload } = depositSignature(tokenProxyAddress, user1.address)
-    await OmniBridge.finTransfer(signature, payload)
+    await OmniBridge[FIN_TRANSFER](signature, payload)
 
     const fee = 0
     const nativeFee = 100
@@ -278,7 +309,7 @@ describe("BridgeToken", () => {
     const tokenProxyAddress = await OmniBridge.nearToEthToken(wrappedNearId)
 
     const { signature, payload } = depositSignature(tokenProxyAddress, user1.address)
-    await OmniBridge.finTransfer(signature, payload)
+    await OmniBridge[FIN_TRANSFER](signature, payload)
 
     const fee = 0
     const nativeFee = 100
@@ -301,7 +332,7 @@ describe("BridgeToken", () => {
     const tokenProxyAddress = await OmniBridge.nearToEthToken(wrappedNearId)
 
     const { signature, payload } = depositSignature(tokenProxyAddress, user1.address)
-    await OmniBridge.finTransfer(signature, payload)
+    await OmniBridge[FIN_TRANSFER](signature, payload)
 
     const fee = 0
     const nativeFee = 100
@@ -327,7 +358,7 @@ describe("BridgeToken", () => {
     const tokenProxyAddress = await token.getAddress()
 
     const { signature, payload } = depositSignature(tokenProxyAddress, user1.address)
-    await OmniBridge.finTransfer(signature, payload)
+    await OmniBridge[FIN_TRANSFER](signature, payload)
 
     await expect(OmniBridge.pause(PauseMode.PausedInitTransfer))
       .to.emit(OmniBridge, "Paused")

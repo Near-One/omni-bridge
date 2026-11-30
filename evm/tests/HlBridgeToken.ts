@@ -2,7 +2,7 @@ import type { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signer
 import { expect } from "chai"
 import { ethers, upgrades } from "hardhat"
 import type { HlOmniBridge, HyperliquedBridgeToken, TestWormhole } from "../typechain-types"
-import { depositSignature, testWallet } from "./helpers/signatures"
+import { FIN_TRANSFER, depositSignature, testWallet } from "./helpers/signatures"
 
 const ACTION_TRANSFER = 0
 const ACTION_INIT_TRANSFER = 1
@@ -487,7 +487,7 @@ describe("HyperliquedBridgeToken", () => {
     it("rejects a relay from a contract, as in a HyperCore system transaction", async () => {
       const { signature, payload } = depositSignature(tokenAddress, user1.address)
       const forwarder = await (await ethers.getContractFactory("TestForwarder")).deploy()
-      const data = omniBridge.interface.encodeFunctionData("finTransfer", [signature, payload])
+      const data = omniBridge.interface.encodeFunctionData(FIN_TRANSFER, [signature, payload])
 
       await expect(
         forwarder.connect(systemSigner).forward(omniBridgeAddress, data, { value: WORMHOLE_FEE }),
@@ -497,7 +497,7 @@ describe("HyperliquedBridgeToken", () => {
 
       expect(await omniBridge.completedTransfers(payload.destinationNonce)).to.equal(false)
       await expect(
-        omniBridge.connect(user2).finTransfer(signature, payload, { value: WORMHOLE_FEE }),
+        omniBridge.connect(user2)[FIN_TRANSFER](signature, payload, { value: WORMHOLE_FEE }),
       ).to.emit(testWormhole, "MessagePublished")
     })
   })
