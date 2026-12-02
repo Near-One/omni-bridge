@@ -18,7 +18,7 @@ use omni_utils::macros::trusted_relayer;
 use omni_utils::near_expect::NearExpect;
 
 const SUBMIT_TRANSFER_TO_BTC_CONNECTOR_CALLBACK_GAS: Gas = Gas::from_tgas(5);
-const WITHDRAW_RBF_GAS: Gas = Gas::from_tgas(100);
+const WITHDRAW_RBF_GAS: Gas = Gas::from_tgas(200);
 
 #[trusted_relayer]
 #[near]
