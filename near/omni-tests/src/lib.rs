@@ -10,6 +10,6 @@ mod omni_token;
 mod prover_chain_binding;
 mod relayer_staking;
 mod restore_transfer_message;
-mod utxo_rbf;
 mod utxo_connector_transfer;
+mod utxo_rbf;
 mod zcash_stale_transfer_poc;
