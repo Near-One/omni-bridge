@@ -1,4 +1,4 @@
-use near_sdk::json_types::U128;
+use near_sdk::json_types::{Base64VecU8, U128};
 use near_sdk::serde::{Deserialize, Serialize};
 use near_sdk::{near, AccountId};
 
@@ -12,7 +12,17 @@ pub enum TokenReceiverMessage {
         input: Vec<OutPoint>,
         output: Vec<TxOut>,
         max_gas_fee: Option<U128>,
+        chain_specific_data: Option<ChainSpecificData>,
     },
+}
+
+/// Chain-specific withdrawal data, mirroring `ChainSpecificData` of the Zcash connector.
+/// Bitcoin takes no such data, so callers pass `None` there.
+#[near(serializers=[json])]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainSpecificData {
+    pub orchard_bundle_bytes: Base64VecU8,
+    pub expiry_height: u32,
 }
 
 #[near(serializers=[borsh, json])]
