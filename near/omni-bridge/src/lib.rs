@@ -15,7 +15,7 @@ use near_sdk::{
     env, ext_contract, near, require, serde_json, AccountId, BorshStorageKey, CryptoHash, Gas,
     GasWeight, NearToken, PanicOnDefault, Promise, PromiseError, PromiseOrValue,
 };
-use omni_types::btc::{TxOut, UTXOChainConfig};
+use omni_types::btc::{ChainSpecificData, TxOut, UTXOChainConfig};
 use omni_types::errors::{BridgeError, StorageBalanceError};
 use omni_types::locker_args::{
     AddDeployedTokenArgs, BindTokenArgs, ClaimFeeArgs, DeployTokenArgs, FinTransferArgs,
@@ -205,7 +205,7 @@ pub trait ExtUTXOConnector {
         &mut self,
         original_btc_pending_verify_id: String,
         output: Vec<TxOut>,
-        chain_specific_data: Option<serde_json::Value>,
+        chain_specific_data: Option<ChainSpecificData>,
     );
 }
 

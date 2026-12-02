@@ -9,7 +9,7 @@ use near_sdk::{
     env, near, require, serde_json, AccountId, Gas, NearToken, Promise, PromiseError,
     PromiseOrValue,
 };
-use omni_types::btc::{TokenReceiverMessage, TxOut, UTXOChainConfig};
+use omni_types::btc::{ChainSpecificData, TokenReceiverMessage, TxOut, UTXOChainConfig};
 use omni_types::errors::BridgeError;
 use omni_types::{
     get_native_token_address, ChainKind, DestinationChainMsg, Fee, TransferId, TransferMessage,
@@ -44,6 +44,7 @@ impl Contract {
                 input: _,
                 output: _,
                 max_gas_fee,
+                chain_specific_data: _,
             } = message
             {
                 require!(
@@ -181,10 +182,9 @@ impl Contract {
     /// On Zcash this only increases the expiry height: the fee and the outputs (transparent and
     /// Orchard) must stay the same as in the original transaction.
     ///
-    /// `chain_specific_data` is passed through to the connector as is. For Zcash it holds
-    /// `{ orchard_bundle_bytes, expiry_height }`: withdrawals with an Orchard bundle must supply
-    /// a freshly built bundle here, because the connector does not carry the original bundle
-    /// over to the replacement transaction. It also lets the caller set the new expiry height.
+    /// `chain_specific_data` is Zcash only (pass `None` for Bitcoin). Withdrawals with an Orchard
+    /// bundle must supply a freshly built bundle here, because the connector does not carry the
+    /// original bundle over to the replacement transaction. It also sets the new expiry height.
     #[payable]
     #[access_control_any(roles(Role::DAO, Role::RbfOperator))]
     pub fn rbf_increase_gas_fee(
@@ -192,7 +192,7 @@ impl Contract {
         chain_kind: ChainKind,
         original_btc_pending_verify_id: String,
         output: Vec<TxOut>,
-        chain_specific_data: Option<serde_json::Value>,
+        chain_specific_data: Option<ChainSpecificData>,
     ) -> Promise {
         ext_utxo_connector::ext(self.get_utxo_chain_connector(chain_kind))
             .with_static_gas(WITHDRAW_RBF_GAS)
