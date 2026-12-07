@@ -5,7 +5,7 @@ import { expect } from "chai"
 import type { BigNumberish } from "ethers"
 import { ethers, upgrades } from "hardhat"
 import type { BridgeToken, OmniBridgeWormhole, TestWormhole } from "../typechain-types"
-import { depositSignature, metadataSignature, testWallet } from "./helpers/signatures"
+import { FIN_TRANSFER, depositSignature, metadataSignature, testWallet } from "./helpers/signatures"
 
 const WormholeFee = 10000
 
@@ -157,7 +157,7 @@ describe("BridgeTokenWormhole", () => {
       feeRecipient: payload.feeRecipient,
     })
 
-    await expect(OmniBridgeWormhole.finTransfer(signature, payload, { value: WormholeFee }))
+    await expect(OmniBridgeWormhole[FIN_TRANSFER](signature, payload, { value: WormholeFee }))
       .to.emit(TestWormhole, "MessagePublished")
       .withArgs(1, messagePayload, consistencyLevel)
 
@@ -170,7 +170,7 @@ describe("BridgeTokenWormhole", () => {
     const { token } = await createToken(wrappedNearId)
     const tokenProxyAddress = await token.getAddress()
     const { signature, payload } = depositSignature(tokenProxyAddress, await user1.getAddress())
-    await OmniBridgeWormhole.finTransfer(signature, payload, { value: WormholeFee })
+    await OmniBridgeWormhole[FIN_TRANSFER](signature, payload, { value: WormholeFee })
 
     const recipient = "testrecipient.near"
     const fee = 0
@@ -218,7 +218,7 @@ describe("BridgeTokenWormhole", () => {
       const { token } = await createToken(wrappedNearId)
       const tokenProxyAddress = await token.getAddress()
       const { signature, payload } = depositSignature(tokenProxyAddress, await user1.getAddress())
-      await OmniBridgeWormhole.finTransfer(signature, payload, { value: WormholeFee })
+      await OmniBridgeWormhole[FIN_TRANSFER](signature, payload, { value: WormholeFee })
       return tokenProxyAddress
     }
 
@@ -345,10 +345,10 @@ describe("BridgeTokenWormhole", () => {
       const { signature, payload } = depositSignature(tokenProxyAddress, await user1.getAddress())
 
       await expect(
-        OmniBridgeWormhole.finTransfer(signature, payload, { value: WormholeFee }),
+        OmniBridgeWormhole[FIN_TRANSFER](signature, payload, { value: WormholeFee }),
       ).to.be.revertedWithCustomError(OmniBridgeWormhole, "InvalidValue")
 
-      const tx = OmniBridgeWormhole.finTransfer(signature, payload)
+      const tx = OmniBridgeWormhole[FIN_TRANSFER](signature, payload)
       await expect(tx).to.emit(OmniBridgeWormhole, "FinTransfer")
       await expect(tx).to.not.emit(TestWormhole, "MessagePublished")
       expect(await token.balanceOf(payload.recipient)).to.equal(payload.amount)
@@ -403,7 +403,7 @@ describe("BridgeTokenWormhole", () => {
     const { token } = await createToken(wrappedNearId)
     const tokenProxyAddress = await token.getAddress()
     const { signature, payload } = depositSignature(tokenProxyAddress, await user1.getAddress())
-    await OmniBridgeWormhole.finTransfer(signature, payload, { value: WormholeFee })
+    await OmniBridgeWormhole[FIN_TRANSFER](signature, payload, { value: WormholeFee })
 
     await expect(
       OmniBridgeWormhole.connect(user1).initTransfer(

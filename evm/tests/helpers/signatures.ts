@@ -11,6 +11,11 @@ interface SignatureData<T> {
 // Constants
 const TEST_PRIVATE_KEY = "0x1234567890123456789012345678901234567890123456789012345678901234"
 export const testWallet = new Wallet(TEST_PRIVATE_KEY)
+// `finTransfer` is overloaded, so ethers needs the full signature
+export const FIN_TRANSFER =
+  "finTransfer(bytes,(uint64,uint8,uint64,address,uint128,address,string,bytes))" as const
+export const FIN_TRANSFER_LEGACY =
+  "finTransfer(bytes,(uint64,uint8,uint64,address,uint128,address,string))" as const
 
 // Message Classes
 class MetadataMessage {
