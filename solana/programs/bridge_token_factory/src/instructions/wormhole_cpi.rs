@@ -84,6 +84,10 @@ impl WormholeCPI<'_> {
     /// While Wormhole publishes, the origin nonce is the Wormhole sequence of the message.
     /// Once Wormhole is disabled the sequence stops, so the program continues from it with its
     /// own counter, which then stays in use even if Wormhole is enabled again.
+    ///
+    /// Saves `config` itself. Do not call it from an instruction that also holds a `mut` copy of
+    /// `config` (e.g. `FinalizeTransfer`): Anchor writes that copy back at the end and undoes the
+    /// increment.
     pub fn next_origin_nonce(&mut self) -> Result<u64> {
         if self.config.next_origin_nonce == 0 {
             if !self.config.wormhole_disabled {
