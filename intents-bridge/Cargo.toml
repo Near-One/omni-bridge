@@ -10,8 +10,8 @@ version = "0.1.0"
 
 [workspace.dependencies]
 defuse-admin-utils.path = "admin-utils"
-defuse-poa-factory.path = "factory"
-defuse-poa-token.path = "token"
+defuse-intents-bridge-factory.path = "factory"
+defuse-intents-bridge-token.path = "token"
 
 cargo-near-build = "0.11.5"
 near-contract-standards = "5.30.0"

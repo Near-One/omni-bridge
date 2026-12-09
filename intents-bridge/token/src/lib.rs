@@ -16,8 +16,8 @@ use near_sdk::{AccountId, ext_contract, json_types::U128};
 /// To withdraw, users can call `ft_transfer` on the deployed token,
 /// pass token itself as `receiver_id` and provide destination address
 /// in `memo` prefixed with `WITHDRAW_TO:`.
-#[ext_contract(ext_poa_fungible_token)]
-pub trait PoaFungibleToken:
+#[ext_contract(ext_intents_bridge_fungible_token)]
+pub trait IntentsBridgeFungibleToken:
     FungibleTokenCore
     + FungibleTokenResolver
     + FungibleTokenMetadataProvider

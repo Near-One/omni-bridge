@@ -2,7 +2,7 @@
 apiVersion: backstage.io/v1alpha1
 kind: Component
 metadata:
-  name: intents-poa-factory
+  name: intents-bridge-token
   tags:
     - contract
     - near
@@ -14,5 +14,3 @@ spec:
   type: contract
   lifecycle: production
   system: intents-protocol
-  deployedAt:
-    - contract:near/mainnet/omft.near

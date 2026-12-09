@@ -46,8 +46,8 @@ pub enum FactoryEvent<'a> {
     OmniTokensUnmarked { tokens: &'a [String] },
 }
 
-#[ext_contract(ext_poa_factory)]
-pub trait PoaFactory: AccessControllable + FullAccessKeys {
+#[ext_contract(ext_intents_bridge_factory)]
+pub trait IntentsBridgeFactory: AccessControllable + FullAccessKeys {
     /// Deploys new token to `token.<CURRENT_ACCOUNT_ID>`.
     /// Requires to attach enough Ⓝ to cover storage costs.
     fn deploy_token(&mut self, token: String, metadata: Option<FungibleTokenMetadata>) -> Promise;
@@ -69,9 +69,9 @@ pub trait PoaFactory: AccessControllable + FullAccessKeys {
         memo: Option<String>,
     ) -> Promise;
 
-    /// Same as [`PoaFactory::ft_deposit`], but deduplicates deposits by
+    /// Same as [`IntentsBridgeFactory::ft_deposit`], but deduplicates deposits by
     /// `deposit_id`: the id is recorded on-chain and the call fails if it was
-    /// already used. Required for omni layer tokens, which [`PoaFactory::ft_deposit`]
+    /// already used. Required for omni layer tokens, which [`IntentsBridgeFactory::ft_deposit`]
     /// rejects.
     ///
     /// NOTE: the `deposit_id` entry is not covered by the attached deposit,
@@ -92,7 +92,7 @@ pub trait PoaFactory: AccessControllable + FullAccessKeys {
     /// Records a withdrawal made on another chain under `withdrawal_id`. Fails if
     /// the id is already used.
     ///
-    /// NOTE: as with [`PoaFactory::ft_omni_deposit`], this storage MUST be
+    /// NOTE: as with [`IntentsBridgeFactory::ft_omni_deposit`], this storage MUST be
     /// subsidised separately by the contract owner.
     fn record_withdrawal(&mut self, withdrawal_id: IdDigest, withdrawal: Withdrawal);
 
@@ -119,7 +119,7 @@ pub trait PoaFactory: AccessControllable + FullAccessKeys {
 
     /// Removes the given deposit ids from storage, allowing them to be reused.
     ///
-    /// As with [`PoaFactory::remove_withdrawals`], unknown ids are ignored.
+    /// As with [`IntentsBridgeFactory::remove_withdrawals`], unknown ids are ignored.
     ///
     /// NOTE: MUST attach 1 yⓃ for security purposes.
     fn remove_deposits(&mut self, deposit_ids: Vec<IdDigest>);
@@ -128,7 +128,7 @@ pub trait PoaFactory: AccessControllable + FullAccessKeys {
     ///
     /// NOTE: MUST attach 1 yⓃ for security purposes.
     fn mark_omni_tokens(&mut self, tokens: Vec<String>);
-    /// Reverts [`PoaFactory::mark_omni_tokens`].
+    /// Reverts [`IntentsBridgeFactory::mark_omni_tokens`].
     ///
     /// NOTE: MUST attach 1 yⓃ for security purposes.
     fn unmark_omni_tokens(&mut self, tokens: Vec<String>);

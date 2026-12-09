@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 fn main() -> Result<(), Box<dyn std::error::Error + 'static>> {
     let workdir = "../token";
-    let env_var_key = "POA_TOKEN_WASM";
+    let env_var_key = "INTENTS_BRIDGE_TOKEN_WASM";
     let manifest = Utf8PathBuf::from_str(workdir)?.join("Cargo.toml");
 
     let build_opts = BuildOpts::builder()

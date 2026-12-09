@@ -13,7 +13,7 @@ use near_sdk::{
     assert_one_yocto, borsh::BorshSerialize, env, json_types::U128, near, require, store::Lazy,
 };
 
-use crate::{PoaFungibleToken, WITHDRAW_MEMO_PREFIX};
+use crate::{IntentsBridgeFungibleToken, WITHDRAW_MEMO_PREFIX};
 
 #[near(
     contract_state,
@@ -66,7 +66,7 @@ impl Contract {
 }
 
 #[near]
-impl PoaFungibleToken for Contract {
+impl IntentsBridgeFungibleToken for Contract {
     #[only(self, owner)]
     #[payable]
     fn set_metadata(&mut self, metadata: FungibleTokenMetadata) {

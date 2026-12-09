@@ -1,7 +1,7 @@
 lints.workspace = true
 
 [package]
-name = "defuse-poa-token"
+name = "defuse-intents-bridge-token"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true

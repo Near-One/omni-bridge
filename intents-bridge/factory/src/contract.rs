@@ -3,7 +3,7 @@ use near_sdk::store::{LookupMap, LookupSet, key::Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use defuse_admin_utils::full_access_keys::{ACCESS_KEY_GAS, FullAccessKeys, ext_full_access_keys};
-use defuse_poa_token::ext_poa_fungible_token;
+use defuse_intents_bridge_token::ext_intents_bridge_fungible_token;
 use near_contract_standards::fungible_token::{core::ext_ft_core, metadata::FungibleTokenMetadata};
 use near_plugins::{
     AccessControlRole, AccessControllable, Pausable, access_control, access_control_any, pause,
@@ -20,15 +20,15 @@ use near_sdk::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{FactoryEvent, IdDigest, PayloadHash, PoaFactory, Withdrawal};
+use crate::{FactoryEvent, IdDigest, IntentsBridgeFactory, PayloadHash, Withdrawal};
 
-const POA_TOKEN_WASM: &[u8] = include_bytes!(std::env!("POA_TOKEN_WASM"));
+const INTENTS_BRIDGE_TOKEN_WASM: &[u8] = include_bytes!(std::env!("INTENTS_BRIDGE_TOKEN_WASM"));
 
-pub const POA_TOKEN_INIT_BALANCE: NearToken = NearToken::from_near(3);
-const POA_TOKEN_NEW_GAS: Gas = Gas::from_tgas(10);
-const POA_TOKEN_FT_DEPOSIT_GAS: Gas = Gas::from_tgas(10);
+pub const INTENTS_BRIDGE_TOKEN_INIT_BALANCE: NearToken = NearToken::from_near(3);
+const INTENTS_BRIDGE_TOKEN_NEW_GAS: Gas = Gas::from_tgas(10);
+const INTENTS_BRIDGE_TOKEN_FT_DEPOSIT_GAS: Gas = Gas::from_tgas(10);
 /// Copied from `near_contract_standards::fungible_token::core_impl::GAS_FOR_FT_TRANSFER_CALL`
-const POA_TOKEN_FT_TRANSFER_CALL_MIN_GAS: Gas = Gas::from_tgas(30);
+const INTENTS_BRIDGE_TOKEN_FT_TRANSFER_CALL_MIN_GAS: Gas = Gas::from_tgas(30);
 
 #[cfg_attr(feature = "abi", derive(::schemars::JsonSchema))]
 #[derive(
@@ -131,7 +131,7 @@ struct OldContract {
 }
 
 #[near]
-impl PoaFactory for Contract {
+impl IntentsBridgeFactory for Contract {
     #[pause]
     #[access_control_any(roles(Role::DAO, Role::TokenDeployer))]
     #[payable]
@@ -145,17 +145,17 @@ impl PoaFactory for Contract {
         let current_storage = env::storage_usage();
         require!(
             env::attached_deposit()
-                >= POA_TOKEN_INIT_BALANCE.saturating_add(
+                >= INTENTS_BRIDGE_TOKEN_INIT_BALANCE.saturating_add(
                     env::storage_byte_cost()
                         .saturating_mul(current_storage.saturating_sub(initial_storage).into())
                 ),
-            "not enough deposit attached to deploy PoA token"
+            "not enough deposit attached to deploy intents bridge token"
         );
 
         Promise::new(Self::token_id(token))
             .create_account()
-            .transfer(POA_TOKEN_INIT_BALANCE)
-            .deploy_contract(POA_TOKEN_WASM.to_vec())
+            .transfer(INTENTS_BRIDGE_TOKEN_INIT_BALANCE)
+            .deploy_contract(INTENTS_BRIDGE_TOKEN_WASM.to_vec())
             .function_call(
                 "new".to_string(),
                 serde_json::to_vec(&json!({
@@ -163,7 +163,7 @@ impl PoaFactory for Contract {
                 }))
                 .unwrap_or_else(|e| panic!("{e}")),
                 NearToken::from_yoctonear(0),
-                POA_TOKEN_NEW_GAS,
+                INTENTS_BRIDGE_TOKEN_NEW_GAS,
             )
     }
 
@@ -174,7 +174,7 @@ impl PoaFactory for Contract {
         assert_one_yocto();
         require!(self.tokens.contains(&token), "token does not exist");
 
-        ext_poa_fungible_token::ext(Self::token_id(token))
+        ext_intents_bridge_fungible_token::ext(Self::token_id(token))
             .with_attached_deposit(NearToken::from_yoctonear(1))
             .set_metadata(metadata)
     }
@@ -429,12 +429,13 @@ impl Contract {
         if let Some(msg) = msg {
             require!(
                 env::prepaid_gas().saturating_sub(env::used_gas())
-                    > POA_TOKEN_FT_DEPOSIT_GAS.saturating_add(POA_TOKEN_FT_TRANSFER_CALL_MIN_GAS),
+                    > INTENTS_BRIDGE_TOKEN_FT_DEPOSIT_GAS
+                        .saturating_add(INTENTS_BRIDGE_TOKEN_FT_TRANSFER_CALL_MIN_GAS),
                 "insufficient gas"
             );
-            ext_poa_fungible_token::ext(token_id.clone())
+            ext_intents_bridge_fungible_token::ext(token_id.clone())
                 .with_attached_deposit(env::attached_deposit())
-                .with_static_gas(POA_TOKEN_FT_DEPOSIT_GAS)
+                .with_static_gas(INTENTS_BRIDGE_TOKEN_FT_DEPOSIT_GAS)
                 .ft_deposit(env::current_account_id(), amount, None)
                 .then(
                     ext_ft_core::ext(token_id)
@@ -442,9 +443,9 @@ impl Contract {
                         .ft_transfer_call(owner_id, amount, memo, msg),
                 )
         } else {
-            ext_poa_fungible_token::ext(token_id)
+            ext_intents_bridge_fungible_token::ext(token_id)
                 .with_attached_deposit(env::attached_deposit())
-                .with_static_gas(POA_TOKEN_FT_DEPOSIT_GAS)
+                .with_static_gas(INTENTS_BRIDGE_TOKEN_FT_DEPOSIT_GAS)
                 .ft_deposit(owner_id, amount, memo)
         }
     }

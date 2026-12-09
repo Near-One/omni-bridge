@@ -430,12 +430,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "defuse-poa-factory"
+name = "defuse-intents-bridge-factory"
 version = "0.1.0"
 dependencies = [
  "cargo-near-build",
  "defuse-admin-utils",
- "defuse-poa-token",
+ "defuse-intents-bridge-token",
  "near-contract-standards",
  "near-plugins",
  "near-sdk",
@@ -446,7 +446,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "defuse-poa-token"
+name = "defuse-intents-bridge-token"
 version = "0.1.0"
 dependencies = [
  "defuse-admin-utils",

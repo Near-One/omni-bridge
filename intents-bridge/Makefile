@@ -22,9 +22,9 @@ clippy:
 	cargo clippy --locked --workspace --all-targets --all-features --features near-sdk/non-contract-usage
 
 clippy-wasm:
-	RUSTFLAGS='--cfg=near' cargo clippy --locked -p defuse-poa-factory --target wasm32-unknown-unknown --features=contract
-	RUSTFLAGS='--cfg=near' cargo clippy --locked -p defuse-poa-token --target wasm32-unknown-unknown --features=contract
-	RUSTFLAGS='--cfg=near' cargo clippy --locked -p defuse-poa-token --target wasm32-unknown-unknown --features=contract,no-registration
+	RUSTFLAGS='--cfg=near' cargo clippy --locked -p defuse-intents-bridge-factory --target wasm32-unknown-unknown --features=contract
+	RUSTFLAGS='--cfg=near' cargo clippy --locked -p defuse-intents-bridge-token --target wasm32-unknown-unknown --features=contract
+	RUSTFLAGS='--cfg=near' cargo clippy --locked -p defuse-intents-bridge-token --target wasm32-unknown-unknown --features=contract,no-registration
 
 fmt:
 	cargo fmt --all --check
