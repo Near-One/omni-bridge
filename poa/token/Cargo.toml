@@ -1,0 +1,47 @@
+lints.workspace = true
+
+[package]
+name = "defuse-poa-token"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+defuse-admin-utils.workspace = true
+
+near-contract-standards.workspace = true
+near-plugins.workspace = true
+near-sdk = { workspace = true, features = ["unstable"] }
+
+[features]
+contract = []
+no-registration = []
+
+[package.metadata.near.reproducible_build]
+image = "sourcescan/cargo-near:0.22.0-rust-1.97.1"
+image_digest = "sha256:7467038bdddc86484b73b416eeadce926ff59013e128e53dec5a19e1cb4b2234"
+passed_env = []
+container_build_command = [
+  "cargo",
+  "near",
+  "build",
+  "non-reproducible-wasm",
+  "--locked",
+  "--features=contract",
+]
+
+[package.metadata.near.reproducible_build.variant.no_registration]
+image = "sourcescan/cargo-near:0.22.0-rust-1.97.1"
+image_digest = "sha256:7467038bdddc86484b73b416eeadce926ff59013e128e53dec5a19e1cb4b2234"
+container_build_command = [
+  "cargo",
+  "near",
+  "build",
+  "non-reproducible-wasm",
+  "--locked",
+  "--features=contract,no-registration",
+]

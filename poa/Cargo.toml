@@ -1,0 +1,53 @@
+[workspace]
+members = ["admin-utils", "factory", "token"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+repository = "https://github.com/Near-One/omni-bridge"
+rust-version = "1.95.0"
+version = "0.1.0"
+
+[workspace.dependencies]
+defuse-admin-utils.path = "admin-utils"
+defuse-poa-factory.path = "factory"
+defuse-poa-token.path = "token"
+
+cargo-near-build = "0.11.5"
+near-contract-standards = "5.30.0"
+near-plugins = "0.5.3"
+near-sdk = "5.30.0"
+
+rstest = "0.26"
+schemars = { version = "0.8", default-features = false }
+serde = "1"
+serde_with = "3.21"
+
+[workspace.lints.rust]
+# `cargo near build` sets `RUSTFLAGS='--cfg=near'`, which lets
+# us select the backend for some operations, while allowing to
+# reuse this code in off-chain components, too.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(near)"] }
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+as_conversions = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+similar_names = "allow"
+too_long_first_doc_paragraph = "allow"
+unreadable_literal = "allow"
+
+[profile.release]
+codegen-units = 1
+opt-level = 3
+lto = true
+debug = false
+strip = "symbols"
+panic = "abort"
+overflow-checks = true
