@@ -1,0 +1,47 @@
+on:
+  push:
+    tags:
+      - 'intents-bridge-v[0-9]+.[0-9]+.[0-9]+*'
+
+  workflow_dispatch:
+
+name: Update Intents Bridge
+jobs:
+  update-intents-bridge:
+    runs-on: warp-ubuntu-2404-x64-16x
+    name: Update Intents Bridge
+    permissions:
+      contents: write
+    steps:
+      - name: Clone the repository
+        uses: actions/checkout@v4
+
+      # Pinned to match the `sourcescan/cargo-near:0.22.0` reproducible build image.
+      - name: Install cargo-near
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf https://github.com/near/cargo-near/releases/download/cargo-near-v0.22.0/cargo-near-installer.sh | sh
+
+      - name: Build contracts
+        run: |
+          make -C intents-bridge build
+        timeout-minutes: 60
+
+      - name: Archive built WASM files
+        env:
+           RAW_TAG: ${{ github.ref_name }}
+        run: |
+          SAFE_TAG="${RAW_TAG//./-}"
+          ZIP_NAME="${SAFE_TAG}.zip"
+          OUT_DIR=./intents-bridge/target/near
+          mkdir -p artifacts
+          cp "$OUT_DIR/defuse_intents_bridge_factory.wasm" artifacts/
+          cp "$OUT_DIR/defuse_intents_bridge_token.wasm" artifacts/
+          cp "$OUT_DIR/no-registration/defuse_intents_bridge_token.wasm" artifacts/defuse_intents_bridge_token_no_registration.wasm
+          zip -j "$ZIP_NAME" artifacts/*
+        shell: bash
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: "*.zip"
