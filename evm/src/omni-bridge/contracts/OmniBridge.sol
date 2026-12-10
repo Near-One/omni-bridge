@@ -278,6 +278,33 @@ contract OmniBridge is
         bytes calldata signatureData,
         BridgeTypes.TransferMessagePayload calldata payload
     ) external payable whenNotPaused(PAUSED_FIN_TRANSFER) {
+        _finTransfer(signatureData, payload);
+    }
+
+    /// @dev Pre-`message` payload layout, kept for backward compatibility.
+    function finTransfer(
+        bytes calldata signatureData,
+        BridgeTypes.LegacyTransferMessagePayload calldata payload
+    ) external payable whenNotPaused(PAUSED_FIN_TRANSFER) {
+        _finTransfer(
+            signatureData,
+            BridgeTypes.TransferMessagePayload({
+                destinationNonce: payload.destinationNonce,
+                originChain: payload.originChain,
+                originNonce: payload.originNonce,
+                tokenAddress: payload.tokenAddress,
+                amount: payload.amount,
+                recipient: payload.recipient,
+                feeRecipient: payload.feeRecipient,
+                message: ""
+            })
+        );
+    }
+
+    function _finTransfer(
+        bytes calldata signatureData,
+        BridgeTypes.TransferMessagePayload memory payload
+    ) internal {
         if (completedTransfers[payload.destinationNonce]) {
             revert NonceAlreadyUsed(payload.destinationNonce);
         }

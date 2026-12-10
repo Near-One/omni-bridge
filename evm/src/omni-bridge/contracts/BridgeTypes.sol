@@ -13,6 +13,16 @@ library BridgeTypes {
         bytes message;
     }
 
+    struct LegacyTransferMessagePayload {
+        uint64 destinationNonce;
+        uint8 originChain;
+        uint64 originNonce;
+        address tokenAddress;
+        uint128 amount;
+        address recipient;
+        string feeRecipient;
+    }
+
     struct MetadataPayload {
         string token;
         string name;
