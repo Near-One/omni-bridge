@@ -30,13 +30,18 @@ __abi-generate = ["near-sdk/__abi-generate"]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-near-sdk.workspace = true
+# `legacy` for `near_sdk::collections`: `store::LookupMap` needs `Ord` keys, and `OmniAddress` is not `Ord`.
+near-sdk = { workspace = true, features = ["legacy"] }
 borsh.workspace = true
 omni-types.workspace = true
 omni-utils.workspace = true
 alloy.workspace = true
 hex.workspace = true
 near-mpc-sdk.workspace = true
+near-plugins.workspace = true
 
 serde_json = "1"
 getrandom = { version = "0.2", features = ["custom"] }
+
+[dev-dependencies]
+near-sdk = { workspace = true, features = ["legacy", "unit-testing"] }
