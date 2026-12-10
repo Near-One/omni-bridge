@@ -126,6 +126,7 @@ pub enum TypesError {
     InvalidHex,
     InvalidHexLength,
     StringTooLong,
+    NonPlainString,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, AsRefStr, ErrorDisplay)]

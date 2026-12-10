@@ -26,8 +26,8 @@ use omni_types::near_events::OmniBridgeEvent;
 use omni_types::prover_result::{InitTransferMessage, ProofMessage, ProverResult};
 use omni_types::{
     get_native_token_address, BasicMetadata, BridgeOnTransferMsg, ChainKind, DestinationChainMsg,
-    Fee, InitTransferMsg, MetadataPayload, Nonce, OmniAddress, PayloadType, SignRequest,
-    TransferId, TransferMessage, TransferMessagePayload, H160,
+    Fee, InitTransferMsg, MetadataPayload, Nonce, OmniAddress, PayloadType, SignRequest, TokenName,
+    TokenSymbol, TransferId, TransferMessage, TransferMessagePayload, TransferMsg, H160,
 };
 use omni_utils::macros::trusted_relayer;
 use omni_utils::near_expect::NearExpect;
@@ -332,9 +332,12 @@ impl Contract {
 
         let metadata_payload = MetadataPayload {
             prefix: PayloadType::Metadata,
-            token: token_id.to_string(),
-            name: metadata.name,
-            symbol: metadata.symbol,
+            token: token_id
+                .to_string()
+                .parse()
+                .near_expect(BridgeError::InvalidMetadata),
+            name: TokenName::new(metadata.name).near_expect(BridgeError::InvalidMetadata),
+            symbol: TokenSymbol::new(metadata.symbol).near_expect(BridgeError::InvalidMetadata),
             decimals: metadata.decimals,
         };
 
@@ -365,13 +368,11 @@ impl Contract {
         #[serializer(borsh)] metadata_payload: MetadataPayload,
     ) {
         if let Ok(signature) = call_result {
-            env::log_str(
-                &OmniBridgeEvent::LogMetadataEvent {
-                    signature,
-                    metadata_payload,
-                }
-                .to_log_string(),
-            );
+            OmniBridgeEvent::LogMetadataEvent {
+                signature,
+                metadata_payload,
+            }
+            .emit();
         }
     }
 
@@ -429,7 +430,7 @@ impl Contract {
             BridgeError::InvalidAmountToTransfer.as_ref()
         );
 
-        let message = DestinationChainMsg::from_json(&transfer_message.msg)
+        let message = DestinationChainMsg::from_json(transfer_message.msg.as_str())
             .and_then(|s| s.destination_msg())
             .unwrap_or_default();
 
@@ -503,7 +504,7 @@ impl Contract {
                 native_fee: init_transfer_msg.native_token_fee,
             },
             sender: OmniAddress::Near(sender_id),
-            msg: init_transfer_msg.msg.map(String::from).unwrap_or_default(),
+            msg: init_transfer_msg.msg.unwrap_or_default(),
             destination_nonce,
             origin_transfer_id: None,
         };
@@ -613,13 +614,11 @@ impl Contract {
                 self.remove_transfer_message(message_payload.transfer_id);
             }
 
-            env::log_str(
-                &OmniBridgeEvent::SignTransferEvent {
-                    signature,
-                    message_payload,
-                }
-                .to_log_string(),
-            );
+            OmniBridgeEvent::SignTransferEvent {
+                signature,
+                message_payload,
+            }
+            .emit();
         }
     }
 
@@ -892,8 +891,8 @@ impl Contract {
     pub fn deploy_native_token(
         &mut self,
         chain_kind: ChainKind,
-        name: String,
-        symbol: String,
+        name: TokenName,
+        symbol: TokenSymbol,
         decimals: u8,
     ) -> Promise {
         let native_token_address = get_native_token_address(chain_kind)
@@ -971,15 +970,13 @@ impl Contract {
             BridgeError::InsufficientStorageDeposit.as_ref()
         );
 
-        env::log_str(
-            &OmniBridgeEvent::BindTokenEvent {
-                token_id: deploy_token.token,
-                token_address: deploy_token.token_address,
-                decimals: deploy_token.decimals,
-                origin_decimals: deploy_token.origin_decimals,
-            }
-            .to_log_string(),
-        );
+        OmniBridgeEvent::BindTokenEvent {
+            token_id: deploy_token.token,
+            token_address: deploy_token.token_address,
+            decimals: deploy_token.decimals,
+            origin_decimals: deploy_token.origin_decimals,
+        }
+        .emit();
 
         attached_deposit.saturating_sub(required_deposit)
     }
@@ -1020,7 +1017,7 @@ impl Contract {
                 native_fee: U128(0),
             },
             sender: OmniAddress::Near(sender_id.clone()),
-            msg: String::new(),
+            msg: TransferMsg::default(),
             destination_nonce,
             origin_transfer_id: None,
         };
@@ -1034,7 +1031,7 @@ impl Contract {
             NearToken::from_yoctonear(0),
         );
 
-        env::log_str(&OmniBridgeEvent::InitTransferEvent { transfer_message }.to_log_string());
+        OmniBridgeEvent::InitTransferEvent { transfer_message }.emit();
     }
 
     pub fn is_deployed_token(&self, token: &AccountId) -> bool {
@@ -1215,18 +1212,16 @@ impl Contract {
                 .storage_deposit(&env::current_account_id(), Some(true))
                 .detach();
 
-            env::log_str(
-                &OmniBridgeEvent::DeployTokenEvent {
-                    token_id: token_info.token_id,
-                    token_address: token_info.token_address,
-                    metadata: BasicMetadata {
-                        name: String::new(),
-                        symbol: String::new(),
-                        decimals: token_info.decimals,
-                    },
-                }
-                .to_log_string(),
-            );
+            OmniBridgeEvent::DeployTokenEvent {
+                token_id: token_info.token_id,
+                token_address: token_info.token_address,
+                metadata: BasicMetadata {
+                    name: TokenName::default(),
+                    symbol: TokenSymbol::default(),
+                    decimals: token_info.decimals,
+                },
+            }
+            .emit();
         }
     }
 
@@ -1331,13 +1326,11 @@ impl Contract {
             .storage_deposit(&env::current_account_id(), Some(true))
             .detach();
 
-        env::log_str(
-            &OmniBridgeEvent::MigrateTokenEvent {
-                old_token_id: old_token,
-                new_token_id: new_token,
-            }
-            .to_log_string(),
-        );
+        OmniBridgeEvent::MigrateTokenEvent {
+            old_token_id: old_token,
+            new_token_id: new_token,
+        }
+        .emit();
     }
 
     #[access_control_any(roles(Role::DAO))]
@@ -1417,9 +1410,7 @@ impl Contract {
 
             self.remove_fin_transfer(&transfer_message.get_transfer_id(), storage_owner);
 
-            env::log_str(
-                &OmniBridgeEvent::FailedFinTransferEvent { transfer_message }.to_log_string(),
-            );
+            OmniBridgeEvent::FailedFinTransferEvent { transfer_message }.emit();
         } else {
             // Send fee to the fee recipient
             if transfer_message.fee.fee.0 > 0 {
@@ -1446,7 +1437,7 @@ impl Contract {
                     .detach();
             }
 
-            env::log_str(&OmniBridgeEvent::FinTransferEvent { transfer_message }.to_log_string());
+            OmniBridgeEvent::FinTransferEvent { transfer_message }.emit();
         }
     }
 
@@ -1564,7 +1555,7 @@ impl Contract {
             return transfer_message.amount;
         }
 
-        env::log_str(&OmniBridgeEvent::InitTransferEvent { transfer_message }.to_log_string());
+        OmniBridgeEvent::InitTransferEvent { transfer_message }.emit();
         U128(0)
     }
 
@@ -1650,7 +1641,7 @@ impl Contract {
                     .amount_without_fee()
                     .near_expect(BridgeError::InvalidFee),
             ),
-            &msg,
+            msg.as_str(),
         )
         .then(
             Self::ext(env::current_account_id())
@@ -1711,7 +1702,7 @@ impl Contract {
             env::attached_deposit(),
         );
 
-        env::log_str(&OmniBridgeEvent::FinTransferEvent { transfer_message }.to_log_string());
+        OmniBridgeEvent::FinTransferEvent { transfer_message }.emit();
     }
 
     fn send_tokens(
@@ -2016,14 +2007,12 @@ impl Contract {
             BridgeError::InsufficientStorageDeposit.as_ref()
         );
 
-        env::log_str(
-            &OmniBridgeEvent::DeployTokenEvent {
-                token_id: token_id.clone(),
-                token_address: token_address.clone(),
-                metadata: metadata.clone(),
-            }
-            .to_log_string(),
-        );
+        OmniBridgeEvent::DeployTokenEvent {
+            token_id: token_id.clone(),
+            token_address: token_address.clone(),
+            metadata: metadata.clone(),
+        }
+        .emit();
 
         ext_deployer::ext(deployer)
             .with_static_gas(DEPLOY_TOKEN_GAS)
@@ -2062,12 +2051,10 @@ impl Contract {
         }
 
         let token = self.get_token_id(&transfer_message.token);
-        env::log_str(
-            &OmniBridgeEvent::ClaimFeeEvent {
-                transfer_message: transfer_message.clone(),
-            }
-            .to_log_string(),
-        );
+        OmniBridgeEvent::ClaimFeeEvent {
+            transfer_message: transfer_message.clone(),
+        }
+        .emit();
 
         self.unlock_tokens_if_needed(transfer_message.get_destination_chain(), &token, token_fee);
 
