@@ -102,6 +102,18 @@ pub enum ProverResult {
     LogMetadata(LogMetadataMessage),
 }
 
+/// Returned by a prover's `verify_proof_v2`, for the prover aggregator.
+/// A separate type, so `ProverResult` and `verify_proof` stay as they are
+/// for the bridge.
+#[near(serializers=[borsh, json])]
+#[derive(Debug, Clone)]
+pub struct ProverResultWithHeight {
+    pub result: ProverResult,
+    /// Height of the source chain block with the proven event.
+    /// `None` if the prover cannot tell (e.g. Wormhole).
+    pub block_height: Option<u64>,
+}
+
 #[near(serializers=[borsh, json])]
 #[derive(Debug, Clone, Copy, Eq, PartialEq, IntoPrimitive)]
 #[repr(u8)]

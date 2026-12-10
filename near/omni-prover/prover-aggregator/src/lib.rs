@@ -8,16 +8,19 @@
 use borsh::BorshDeserialize;
 use near_sdk::json_types::U128;
 use near_sdk::{env, ext_contract, near, AccountId, Gas, PanicOnDefault, Promise, PromiseError};
-use omni_types::prover_result::ProverResult;
+use omni_types::prover_result::{ProverResult, ProverResultWithHeight};
 use omni_types::OmniAddress;
 
 // TODO: tune.
 const VERIFY_PROOF_GAS: Gas = Gas::from_tgas(30);
 const VERIFY_PROOF_CALLBACK_GAS: Gas = Gas::from_tgas(10);
 
+/// Like `verify_proof`, but returns `ProverResultWithHeight`.
+// TODO: implement `verify_proof_v2` in evm-prover and mpc-omni-prover
+// (and in wormhole, returning `None`, if it is used here).
 #[ext_contract(ext_prover)]
 pub trait Prover {
-    fn verify_proof(&self, #[serializer(borsh)] input: Vec<u8>);
+    fn verify_proof_v2(&self, #[serializer(borsh)] input: Vec<u8>);
 }
 
 /// TODO: move to `omni_types::prover_args`.
@@ -63,7 +66,7 @@ impl ProverAggregator {
 
         ext_prover::ext(args.prover_account_id)
             .with_static_gas(VERIFY_PROOF_GAS)
-            .verify_proof(args.prover_args)
+            .verify_proof_v2(args.prover_args)
             .then(
                 Self::ext(env::current_account_id())
                     .with_static_gas(VERIFY_PROOF_CALLBACK_GAS)
@@ -79,15 +82,19 @@ impl ProverAggregator {
         #[serializer(borsh)] is_last: bool,
         #[callback_result]
         #[serializer(borsh)]
-        call_result: Result<ProverResult, PromiseError>,
+        call_result: Result<ProverResultWithHeight, PromiseError>,
     ) -> Result<ProverResult, String> {
-        let result = call_result.map_err(|_| "ERR_INNER_PROVER_FAILED".to_owned())?;
+        let ProverResultWithHeight {
+            result,
+            block_height: _block_height,
+        } = call_result.map_err(|_| "ERR_INNER_PROVER_FAILED".to_owned())?;
 
         if !is_last {
-            // TODO: volumetric check, then record the volume.
+            // TODO: volumetric check with `block_height`, then record the volume.
             return Err("ERR_VOLUME_CHECK_NOT_IMPLEMENTED".to_owned());
         }
 
+        // The bridge gets the plain `ProverResult`, as from any other prover.
         Ok(result)
     }
 
