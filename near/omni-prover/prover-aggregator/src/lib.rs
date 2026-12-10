@@ -6,8 +6,10 @@
 //! The others are limited by volume (TODO).
 
 use borsh::BorshDeserialize;
+use near_sdk::json_types::U128;
 use near_sdk::{env, ext_contract, near, AccountId, Gas, PanicOnDefault, Promise, PromiseError};
 use omni_types::prover_result::ProverResult;
+use omni_types::OmniAddress;
 
 // TODO: tune.
 const VERIFY_PROOF_GAS: Gas = Gas::from_tgas(30);
@@ -21,8 +23,9 @@ pub trait Prover {
 /// TODO: move to `omni_types::prover_args`.
 #[near(serializers = [borsh])]
 pub struct AggregatorVerifyProofArgs {
-    /// Index in `provers`.
-    pub prover_index: u8,
+    /// One of `provers`. An account, not an index, so the list can change
+    /// without changing the relayer.
+    pub prover_account_id: AccountId,
     pub prover_args: Vec<u8>,
 }
 
@@ -51,14 +54,14 @@ impl ProverAggregator {
         let args = AggregatorVerifyProofArgs::try_from_slice(&input)
             .unwrap_or_else(|_| env::panic_str("ERR_PARSE_ARGS"));
 
-        let index = usize::from(args.prover_index);
-        let prover = self
+        let index = self
             .provers
-            .get(index)
+            .iter()
+            .position(|prover| prover == &args.prover_account_id)
             .unwrap_or_else(|| env::panic_str("ERR_UNKNOWN_PROVER"));
         let is_last = index + 1 == self.provers.len();
 
-        ext_prover::ext(prover.clone())
+        ext_prover::ext(args.prover_account_id)
             .with_static_gas(VERIFY_PROOF_GAS)
             .verify_proof(args.prover_args)
             .then(
@@ -86,5 +89,18 @@ impl ProverAggregator {
         }
 
         Ok(result)
+    }
+
+    /// Tells the relayer which prover to use for a transfer: the fastest one
+    /// whose volume limits it fits right now, or the last one if none.
+    /// Only a hint: the real check is in `verify_proof_callback`.
+    #[allow(unused_variables, clippy::needless_pass_by_value)]
+    pub fn get_prover(&self, token: OmniAddress, amount: U128, block_height: u64) -> AccountId {
+        // TODO: pick the fastest prover that fits the volume limits, using the
+        // finalized height stored in the volumetric state.
+        self.provers
+            .last()
+            .unwrap_or_else(|| env::panic_str("ERR_NO_PROVERS"))
+            .clone()
     }
 }
