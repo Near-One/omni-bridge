@@ -101,8 +101,7 @@ impl MpcOmniProver {
         )
     }
 
-    /// Same as `verify_proof`, but also returns the height of the block with the
-    /// event (`ProverResultWithHeight`). Used by the prover aggregator.
+    /// Like `verify_proof`, but also returns the block height.
     #[allow(clippy::needless_pass_by_value)]
     pub fn verify_proof_v2(&self, #[serializer(borsh)] input: Vec<u8>) -> Promise {
         let (mpc_promise, args, chain_kind) = self.start_mpc_verification(&input);
@@ -153,7 +152,6 @@ impl MpcOmniProver {
             })
     }
 
-    /// Validates the request and starts its verification by MPC.
     fn start_mpc_verification(&self, input: &[u8]) -> (Promise, MpcVerifyProofArgs, ChainKind) {
         let args = MpcVerifyProofArgs::try_from_slice(input).near_expect(ProverError::ParseArgs);
 
@@ -185,9 +183,6 @@ impl MpcOmniProver {
         (mpc_promise, args, chain_kind)
     }
 
-    /// Checks the MPC response against the payload and parses the event.
-    /// Also returns the height of the block with the event, if the chain's
-    /// extracted value has one.
     fn check_response_and_parse(
         proof_kind: ProofKind,
         sign_payload_bytes: &[u8],
@@ -221,9 +216,7 @@ impl MpcOmniProver {
         Ok((result, Self::extract_block_height(payload_v1)))
     }
 
-    /// Height of the block with the event. The parsers above have already
-    /// checked that the payload holds exactly one value of the expected type.
-    /// Aptos events carry no block height, so it is `None` for them.
+    /// `None` for Aptos: its events carry no block height.
     fn extract_block_height(payload: &ForeignTxSignPayloadV1) -> Option<u64> {
         match payload.values.first()? {
             ExtractedValue::EvmExtractedValue(EvmExtractedValue::Log(evm_log)) => {

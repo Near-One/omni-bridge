@@ -18,8 +18,6 @@ const BLOCK_HASH_SAFE_GAS: Gas = Gas::from_tgas(5);
 
 type H256 = [u8; 32];
 
-/// A receipt proven to be in a block, before the block is checked against the
-/// light client.
 struct VerifiedReceipt {
     kind: ProofKind,
     log_entry_data: Vec<u8>,
@@ -76,8 +74,7 @@ impl EvmProver {
         ))
     }
 
-    /// Same as `verify_proof`, but also returns the height of the block with the
-    /// event (`ProverResultWithHeight`). Used by the prover aggregator.
+    /// Like `verify_proof`, but also returns the block height.
     ///
     /// # Errors
     ///
@@ -164,8 +161,6 @@ impl EvmProver {
         parse_evm_proof(kind, self.chain_kind, log_entry_data)
     }
 
-    /// Checks that the log is in the receipt and the receipt is in the block.
-    /// The block itself is checked against the light client afterwards.
     fn verify_receipt_in_block(input: &[u8]) -> Result<VerifiedReceipt, String> {
         let args = EvmVerifyProofArgs::try_from_slice(input)
             .map_err(|_| ProverError::ParseArgs.to_string())?;

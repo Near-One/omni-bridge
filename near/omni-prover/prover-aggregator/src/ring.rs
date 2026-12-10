@@ -1,20 +1,11 @@
-//! A copy of `BlockAmountRing` from btc-bridge
-//! (`contracts/satoshi-bridge/src/block_amount_ring.rs`), kept as close to it
-//! as possible. The differences:
-//! - a cell holds a batch of `batch_size` blocks, not one block, so the ring
-//!   also keeps `batch_size`;
-//! - the window is the last `capacity` batches up to the newest recorded one
-//!   (there is no light client tip), and a block older than the window does
-//!   not fit at all;
-//! - amounts are USD, not satoshis;
-//! - no `unbump` and `resize` yet.
+//! `BlockAmountRing` from btc-bridge, but a cell holds a batch of blocks and the
+//! window is the last `capacity` batches up to the newest recorded one.
 
 use near_sdk::{near, require};
 
 use crate::ProverAggregator;
 
-/// One extra batch, so a batch leaves the window only when all of its blocks
-/// are more than `window_blocks` below the newest recorded block.
+/// A batch leaves the window only when all its blocks are `window_blocks` deep.
 pub const BATCH_AMOUNT_RING_CAPACITY_SLACK: usize = 1;
 
 #[near(serializers = [borsh])]
@@ -25,12 +16,7 @@ pub struct BatchAmountCell {
     pub cumulative_usd: u128,
 }
 
-/// Fixed-capacity ring of cumulative USD amounts per batch of source blocks
-/// (slot = `batch_id % capacity`), so the limits apply to the total bridged
-/// from a rolling window of batches rather than to each transfer separately.
-///
-/// USD totals add up with saturation: a saturated total exceeds every limit,
-/// so it can only send a transfer to a more secure prover, never to a faster one.
+/// Cumulative USD per batch, slot = `batch_id % capacity`.
 #[near(serializers = [borsh])]
 #[cfg_attr(not(target_arch = "wasm32"), derive(Debug, PartialEq, Eq))]
 pub struct BatchAmountRing {
@@ -39,7 +25,7 @@ pub struct BatchAmountRing {
 }
 
 impl BatchAmountRing {
-    /// `window_blocks`: how many blocks the source chain needs to finalize a block.
+    /// `window_blocks`: blocks the source chain needs for finality.
     pub fn capacity_for(batch_size: u64, window_blocks: u64) -> usize {
         require!(batch_size > 0, "Batch size must be > 0");
         usize::try_from(window_blocks.div_ceil(batch_size)).expect("capacity fits usize")
@@ -110,8 +96,6 @@ impl BatchAmountRing {
 }
 
 impl ProverAggregator {
-    /// Panics unless bridging `amount` from `block_height` keeps the window
-    /// within `limit`, then records the amount.
     pub(crate) fn bump_and_check_volume(&mut self, block_height: u64, amount: u128, limit: u128) {
         require!(
             self.volume_window_satisfied(block_height, amount, limit),
@@ -121,9 +105,6 @@ impl ProverAggregator {
         self.usd_volume.bump(batch_id, amount);
     }
 
-    /// Checks that bridging `amount` from `block_height` would keep the total
-    /// of the window within `limit`. A batch whose slot holds a newer one
-    /// counts as saturated.
     pub(crate) fn volume_window_satisfied(
         &self,
         block_height: u64,
@@ -135,7 +116,6 @@ impl ProverAggregator {
         let batch_id = ring.batch_of(block_height);
         let newest = ring.anchor_batch_id().max(batch_id);
 
-        // Older than the window: its volume cannot be accounted.
         if newest - batch_id >= capacity {
             return false;
         }
@@ -289,8 +269,7 @@ mod tests {
         assert_eq!(ring.anchor_batch_id(), 102);
     }
 
-    // The window, through the contract: batches of 10 blocks, window of 30
-    // blocks, so capacity 4 batches (see `crate::tests::aggregator`).
+    // Batches of 10 blocks, capacity 4 (see `crate::tests::aggregator`).
 
     const LIMIT: u128 = 100;
 

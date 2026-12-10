@@ -1,12 +1,6 @@
-//! Prover aggregator.
-//!
-//! Registered in the bridge as the prover for a chain. Sends a proof to one of
-//! `provers`, ordered from the fastest and least secure to the most secure.
-//! The last prover is the secure one: its result is returned as is.
-//! The others are limited by volume. One ring (see `ring.rs`) holds the USD
-//! value bridged through all of them from recent source blocks, and each of
-//! them has its own threshold for that total (`ProverConfig::usd_limit`),
-//! growing towards the secure end of the list.
+//! Prover aggregator: the bridge's prover for a chain. Routes a proof to one of
+//! `provers`. All but the last are limited by the USD volume bridged through
+//! them from recent source blocks; the last one is secure and unlimited.
 
 use borsh::BorshDeserialize;
 use near_plugins::{access_control, access_control_any, AccessControlRole, AccessControllable};
@@ -26,12 +20,12 @@ use crate::ring::BatchAmountRing;
 
 mod ring;
 
-// TODO: tune.
-const VERIFY_PROOF_GAS: Gas = Gas::from_tgas(30);
+/// Minimum for the prover: the MPC prover itself attaches 15 + 7 Tgas.
+/// The prover also gets all the gas left after this call.
+const VERIFY_PROOF_GAS: Gas = Gas::from_tgas(25);
 const VERIFY_PROOF_CALLBACK_GAS: Gas = Gas::from_tgas(10);
 
-/// A token price is the USD value of one smallest unit of the token, × 10^30.
-/// USD values (the ring and the limits) are USD × 10^6.
+/// Prices: USD per smallest token unit × 10^30. USD values: USD × 10^6.
 /// So `usd = amount * price / 10^24`.
 const PRICE_SCALE: u128 = 1_000_000_000_000_000_000_000_000;
 
@@ -39,7 +33,6 @@ const PRICE_SCALE: u128 = 1_000_000_000_000_000_000_000_000;
 #[serde(crate = "near_sdk::serde")]
 pub enum Role {
     DAO,
-    /// May set token prices.
     PriceOperator,
 }
 
@@ -50,8 +43,7 @@ enum StorageKey {
     CountedTransfers,
 }
 
-/// Like `verify_proof`, but returns `ProverResultWithHeight`.
-// TODO: wormhole has no `verify_proof_v2` yet (it would return `None`).
+// TODO: `verify_proof_v2` in wormhole.
 #[ext_contract(ext_prover)]
 pub trait Prover {
     fn verify_proof_v2(&self, #[serializer(borsh)] input: Vec<u8>);
@@ -61,9 +53,8 @@ pub trait Prover {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProverConfig {
     pub account_id: AccountId,
-    /// Max USD value (× 10^6) in the window of `usd_volume`, this transfer
-    /// included, for this prover to be used. `None` only for the last,
-    /// secure prover, which is not limited by volume.
+    /// Max USD in the volume window, this transfer included.
+    /// `None` only for the last prover.
     pub usd_limit: Option<U128>,
 }
 
@@ -71,29 +62,19 @@ pub struct ProverConfig {
 #[derive(PanicOnDefault)]
 #[access_control(role_type(Role))]
 pub struct ProverAggregator {
-    /// The only account allowed to call `verify_proof`, so nobody else can use
-    /// up the volume limits.
     pub bridge_account_id: AccountId,
-    /// From the fastest and least secure to the most secure, with
-    /// non-decreasing limits. The last one has no limit.
+    /// Fastest first.
     pub provers: Vec<ProverConfig>,
-    /// See `PRICE_SCALE`. A token without a price goes only through the last
-    /// prover.
     pub token_prices: LookupMap<OmniAddress, u128>,
-    /// USD value (× 10^6) bridged through the non-last provers, per batch of
-    /// source blocks.
     pub usd_volume: BatchAmountRing,
-    /// Transfers whose volume is already in `usd_volume`, so a retry of the
-    /// same transfer does not use the limit again. Same key as the bridge's
-    /// `finalised_transfers`. Grows with every transfer through a non-last
-    /// prover; the storage is paid from this contract's balance.
+    /// Transfers already in `usd_volume`, so a retry is not counted twice.
     pub counted_transfers: LookupSet<TransferId>,
     // TODO: per-token limits.
 }
 
 #[near]
 impl ProverAggregator {
-    /// The caller becomes the super admin and gets the DAO role, as in the bridge.
+    /// The caller becomes the super admin and gets the DAO role.
     #[init]
     #[must_use]
     pub fn init(
@@ -140,10 +121,12 @@ impl ProverAggregator {
 
         ext_prover::ext(args.prover_account_id)
             .with_static_gas(VERIFY_PROOF_GAS)
+            .with_unused_gas_weight(1)
             .verify_proof_v2(args.prover_args)
             .then(
                 Self::ext(env::current_account_id())
                     .with_static_gas(VERIFY_PROOF_CALLBACK_GAS)
+                    .with_unused_gas_weight(0)
                     .verify_proof_callback(usd_limit),
             )
     }
@@ -166,7 +149,7 @@ impl ProverAggregator {
         if let Some(usd_limit) = usd_limit {
             let block_height = block_height.ok_or("ERR_NO_BLOCK_HEIGHT")?;
 
-            // TODO: decide whether other proof kinds may go through a fast prover.
+            // TODO: other proof kinds through limited provers.
             let ProverResult::InitTransfer(transfer) = &result else {
                 return Err("ERR_ONLY_INIT_TRANSFER_VIA_FAST_PROVER".to_owned());
             };
@@ -179,20 +162,16 @@ impl ProverAggregator {
                 origin_chain: transfer.sender.get_chain(),
                 origin_nonce: transfer.origin_nonce,
             };
-            // Counted only the first time. If the check below panics, the
-            // insert is reverted together with everything else.
             if self.counted_transfers.insert(&transfer_id) {
                 self.bump_and_check_volume(block_height, usd, usd_limit);
             }
         }
 
-        // The bridge gets the plain `ProverResult`, as from any other prover.
         Ok(result)
     }
 
-    /// Tells the relayer which prover to use for a transfer: the first one
-    /// whose limit the transfer fits right now, otherwise the last one.
-    /// Only a hint: the real check is in `verify_proof_callback`.
+    /// For the relayer: the first prover whose limit the transfer fits now,
+    /// otherwise the last one.
     #[allow(clippy::needless_pass_by_value)]
     pub fn get_prover(&self, token: OmniAddress, amount: U128, block_height: u64) -> AccountId {
         let usd = self.usd_value(&token, amount.0);
@@ -205,7 +184,6 @@ impl ProverAggregator {
                     self.volume_window_satisfied(block_height, usd, limit.0)
                 }
                 (Some(_), None) => false,
-                // The last prover takes everything.
                 (None, _) => true,
             })
             .unwrap_or_else(|| env::panic_str("ERR_NO_PROVERS"));
@@ -213,8 +191,7 @@ impl ProverAggregator {
         prover.account_id.clone()
     }
 
-    /// Sets the prices of many tokens at once. `None` removes the price: the
-    /// token then goes only through the last prover.
+    /// `None` removes the price.
     #[access_control_any(roles(Role::DAO, Role::PriceOperator))]
     pub fn set_token_prices(&mut self, prices: Vec<(OmniAddress, Option<U128>)>) {
         for (token, price) in prices {
@@ -236,8 +213,7 @@ impl ProverAggregator {
         self.bridge_account_id = bridge_account_id;
     }
 
-    // TODO: change `batch_size` / `window_blocks`. The recorded volume cannot
-    // be moved to new batches exactly, and dropping it would free the limit.
+    // TODO: change `batch_size` / `window_blocks`.
 
     pub fn get_bridge_account_id(&self) -> AccountId {
         self.bridge_account_id.clone()
@@ -285,8 +261,7 @@ fn assert_valid_provers(provers: &[ProverConfig]) {
     );
 }
 
-/// Rounded up, and saturated on overflow: either way the check only gets
-/// stricter.
+/// Rounded up and saturated on overflow, so the check only gets stricter.
 fn usd_value(amount: u128, price: u128) -> u128 {
     amount
         .checked_mul(price)
@@ -305,8 +280,7 @@ pub(crate) mod tests {
 
     use super::{assert_valid_provers, usd_value, ProverAggregator, ProverConfig};
 
-    /// USD × 10^6 per smallest unit: one unit of the token is $10^-6, so the
-    /// USD value equals the amount.
+    /// The USD value equals the amount.
     const PRICE_ONE_TO_ONE: u128 = 1_000_000_000_000_000_000_000_000;
 
     fn account(name: &str) -> AccountId {
@@ -344,7 +318,6 @@ pub(crate) mod tests {
         aggregator
     }
 
-    /// What a prover returns for a transfer of `amount` of `token()` from block 1000.
     fn prover_result(origin_nonce: u64, amount: u128) -> ProverResultWithHeight {
         ProverResultWithHeight {
             result: ProverResult::InitTransfer(InitTransferMessage {
