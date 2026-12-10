@@ -3447,6 +3447,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "prover-aggregator"
+version = "0.4.19"
+dependencies = [
+ "borsh",
+ "near-sdk",
+ "omni-types",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
