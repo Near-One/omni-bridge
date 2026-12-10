@@ -16,10 +16,11 @@ use near_mpc_sdk::{
     sign::DomainId,
 };
 use near_plugins::{access_control, access_control_any, AccessControlRole, AccessControllable};
+use near_sdk::collections::{LookupMap, LookupSet};
 use near_sdk::serde::{Deserialize, Serialize};
 use near_sdk::{
-    env, ext_contract, json_types::U128, near, require, AccountId, Gas, NearToken, PanicOnDefault,
-    Promise,
+    borsh::BorshSerialize, env, ext_contract, json_types::U128, near, require, AccountId,
+    BorshStorageKey, Gas, NearToken, PanicOnDefault, Promise,
 };
 use omni_types::{
     aptos::events::parse_aptos_proof,
@@ -29,7 +30,7 @@ use omni_types::{
     prover_args::MpcVerifyProofArgs,
     prover_result::{ProofKind, ProverResult},
     starknet::events::parse_starknet_proof,
-    ChainKind, OmniAddress,
+    ChainKind, OmniAddress, TransferId,
 };
 use omni_utils::near_expect::NearExpect;
 
@@ -45,6 +46,10 @@ const VERIFY_FOREIGN_TX_GAS: Gas = Gas::from_tgas(15);
 const VERIFY_CALLBACK_GAS: Gas = Gas::from_tgas(7);
 const ONE_YOCTO: NearToken = NearToken::from_yoctonear(1);
 
+/// Prices: USD per smallest token unit × 10^30. USD values: USD × 10^6.
+/// So `usd = amount * price / 10^24`.
+const PRICE_SCALE: u128 = 1_000_000_000_000_000_000_000_000;
+
 #[ext_contract(ext_mpc_contract)]
 pub trait MpcContract {
     fn verify_foreign_transaction(&mut self, request: VerifyForeignTransactionRequestArgs);
@@ -54,6 +59,14 @@ pub trait MpcContract {
 #[serde(crate = "near_sdk::serde")]
 pub enum Role {
     DAO,
+    PriceOperator,
+}
+
+#[derive(BorshSerialize, BorshStorageKey)]
+#[borsh(crate = "near_sdk::borsh")]
+enum StorageKey {
+    TokenPrices,
+    CountedTransfers,
 }
 
 /// A weaker finality, allowed while the USD volume stays within `usd_limit`.
@@ -75,6 +88,9 @@ pub struct MpcOmniProver {
     pub fast_finalities: HashMap<ChainKind, Vec<FastFinality>>,
     /// USD volume through fast finalities, per chain: heights of different chains do not compare.
     pub usd_volume: HashMap<ChainKind, BatchAmountRing>,
+    pub token_prices: LookupMap<OmniAddress, u128>,
+    /// Transfers already in `usd_volume`, so a retry is not counted twice.
+    pub counted_transfers: LookupSet<TransferId>,
 }
 
 #[near]
@@ -109,6 +125,8 @@ impl MpcOmniProver {
             finalities,
             fast_finalities: HashMap::new(),
             usd_volume: HashMap::new(),
+            token_prices: LookupMap::new(StorageKey::TokenPrices),
+            counted_transfers: LookupSet::new(StorageKey::CountedTransfers),
         };
         contract.acl_init_super_admin(env::predecessor_account_id());
         contract.acl_grant_role(Role::DAO.into(), env::predecessor_account_id());
@@ -158,6 +176,22 @@ impl MpcOmniProver {
         let capacity = BatchAmountRing::capacity_for(batch_size, window_blocks);
         self.usd_volume
             .insert(chain_kind, BatchAmountRing::new(batch_size, capacity));
+    }
+
+    /// `None` removes the price.
+    #[access_control_any(roles(Role::DAO, Role::PriceOperator))]
+    pub fn set_token_prices(&mut self, prices: Vec<(OmniAddress, Option<U128>)>) {
+        for (token, price) in prices {
+            match price {
+                Some(price) => self.token_prices.insert(&token, &price.0),
+                None => self.token_prices.remove(&token),
+            };
+        }
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn get_token_price(&self, token: OmniAddress) -> Option<U128> {
+        self.token_prices.get(&token).map(U128)
     }
 
     /// The finality the relayer should request from MPC for this transfer.
@@ -246,24 +280,40 @@ impl MpcOmniProver {
         if let Some(usd_limit) = usd_limit {
             let block_height =
                 Self::extract_block_height(payload_v1).ok_or("ERR_NO_BLOCK_HEIGHT")?;
-            // Other proof kinds are rare: they wait for the most secure finality.
-            let ProverResult::InitTransfer(transfer) = &result else {
-                return Err("ERR_ONLY_INIT_TRANSFER_VIA_FAST_FINALITY".to_string());
-            };
-            let usd = self
-                .usd_value(&transfer.token, transfer.amount.0)
-                .ok_or("ERR_TOKEN_HAS_NO_PRICE")?;
-            // TODO: count each transfer once, a retry must not bump the volume again.
-            self.bump_and_check_volume(chain_kind, block_height, usd, usd_limit);
+            self.count_fast_transfer(chain_kind, block_height, &result, usd_limit)?;
         }
 
         Ok(result)
     }
 
-    /// TODO: from token prices. Until then no token has a price.
-    #[allow(clippy::unused_self)]
-    fn usd_value(&self, _token: &OmniAddress, _amount: u128) -> Option<u128> {
-        None
+    pub(crate) fn count_fast_transfer(
+        &mut self,
+        chain_kind: ChainKind,
+        block_height: u64,
+        result: &ProverResult,
+        usd_limit: u128,
+    ) -> Result<(), String> {
+        // Other proof kinds are rare: they wait for the most secure finality.
+        let ProverResult::InitTransfer(transfer) = result else {
+            return Err("ERR_ONLY_INIT_TRANSFER_VIA_FAST_FINALITY".to_string());
+        };
+        let usd = self
+            .usd_value(&transfer.token, transfer.amount.0)
+            .ok_or("ERR_TOKEN_HAS_NO_PRICE")?;
+        let transfer_id = TransferId {
+            origin_chain: transfer.sender.get_chain(),
+            origin_nonce: transfer.origin_nonce,
+        };
+        if self.counted_transfers.insert(&transfer_id) {
+            self.bump_and_check_volume(chain_kind, block_height, usd, usd_limit);
+        }
+        Ok(())
+    }
+
+    fn usd_value(&self, token: &OmniAddress, amount: u128) -> Option<u128> {
+        self.token_prices
+            .get(token)
+            .map(|price| usd_value(amount, price))
     }
 
     fn extract_block_height(payload: &ForeignTxSignPayloadV1) -> Option<u64> {
@@ -409,6 +459,13 @@ impl MpcOmniProver {
 
         parse_aptos_proof(kind, ChainKind::Aptos, &event.type_tag, &event.data)
     }
+}
+
+/// Rounded up and saturated on overflow, so the check only gets stricter.
+pub(crate) fn usd_value(amount: u128, price: u128) -> u128 {
+    amount
+        .checked_mul(price)
+        .map_or(u128::MAX, |value| value.div_ceil(PRICE_SCALE))
 }
 
 fn evm_log_to_rlp(
