@@ -14,7 +14,8 @@ use omni_types::prover_result::{ProofKind, ProverResult};
 
 use omni_types::{ChainKind, OmniAddress, H256};
 
-use crate::{evm_log_to_rlp, MpcFinality, MpcOmniProver};
+use crate::{evm_log_to_rlp, FastFinality, MpcFinality, MpcOmniProver};
+use near_sdk::json_types::U128;
 
 fn test_aptos_request() -> AptosRpcRequest {
     AptosRpcRequest {
@@ -734,5 +735,77 @@ fn test_build_request_args_sets_expected_payload_hash() {
     assert_eq!(
         json["expected_payload_hash"],
         near_sdk::serde_json::to_value(&expected_hash).unwrap()
+    );
+}
+
+fn arb_request(finality: EvmFinality) -> ForeignChainRpcRequest {
+    ForeignChainRpcRequest::Arbitrum(EvmRpcRequest {
+        finality,
+        ..test_evm_request()
+    })
+}
+
+fn prover_with_fast_arb() -> MpcOmniProver {
+    let mut prover = MpcOmniProver::init("v1.signer".parse().unwrap());
+    prover.set_fast_finalities(
+        ChainKind::Arb,
+        vec![FastFinality {
+            finality: MpcFinality::Evm(EvmFinality::Latest),
+            usd_limit: U128(100),
+        }],
+    );
+    prover
+}
+
+#[test]
+fn test_usd_limit_for_request_secure_finality_has_no_limit() {
+    let prover = prover_with_fast_arb();
+    assert_eq!(
+        prover.usd_limit_for_request(ChainKind::Arb, &arb_request(EvmFinality::Safe)),
+        None
+    );
+}
+
+#[test]
+fn test_usd_limit_for_request_fast_finality_has_limit() {
+    let prover = prover_with_fast_arb();
+    assert_eq!(
+        prover.usd_limit_for_request(ChainKind::Arb, &arb_request(EvmFinality::Latest)),
+        Some(100)
+    );
+}
+
+#[test]
+// `near_expect` panics without a message in unit tests.
+#[should_panic]
+fn test_usd_limit_for_request_unlisted_finality_panics() {
+    let prover = prover_with_fast_arb();
+    prover.usd_limit_for_request(ChainKind::Arb, &arb_request(EvmFinality::Finalized));
+}
+
+#[test]
+// `near_expect` panics without a message in unit tests.
+#[should_panic]
+fn test_usd_limit_for_request_without_fast_finalities_panics() {
+    let prover = MpcOmniProver::init("v1.signer".parse().unwrap());
+    prover.usd_limit_for_request(ChainKind::Arb, &arb_request(EvmFinality::Latest));
+}
+
+#[test]
+#[should_panic(expected = "ERR_LIMITS_MUST_NOT_DECREASE")]
+fn test_set_fast_finalities_decreasing_limits_panics() {
+    let mut prover = MpcOmniProver::init("v1.signer".parse().unwrap());
+    prover.set_fast_finalities(
+        ChainKind::Eth,
+        vec![
+            FastFinality {
+                finality: MpcFinality::Evm(EvmFinality::Latest),
+                usd_limit: U128(200),
+            },
+            FastFinality {
+                finality: MpcFinality::Evm(EvmFinality::Safe),
+                usd_limit: U128(100),
+            },
+        ],
     );
 }

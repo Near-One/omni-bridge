@@ -15,7 +15,10 @@ use near_mpc_sdk::{
     },
     sign::DomainId,
 };
-use near_sdk::{ext_contract, near, require, AccountId, Gas, NearToken, PanicOnDefault, Promise};
+use near_sdk::{
+    ext_contract, json_types::U128, near, require, AccountId, Gas, NearToken, PanicOnDefault,
+    Promise,
+};
 use omni_types::{
     aptos::events::parse_aptos_proof,
     errors::ProverError,
@@ -24,7 +27,7 @@ use omni_types::{
     prover_args::MpcVerifyProofArgs,
     prover_result::{ProofKind, ProverResult},
     starknet::events::parse_starknet_proof,
-    ChainKind,
+    ChainKind, OmniAddress,
 };
 use omni_utils::near_expect::NearExpect;
 
@@ -42,11 +45,22 @@ pub trait MpcContract {
     fn verify_foreign_transaction(&mut self, request: VerifyForeignTransactionRequestArgs);
 }
 
+/// A weaker finality, allowed while the USD volume stays within `usd_limit`.
+#[near(serializers = [borsh, json])]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FastFinality {
+    pub finality: MpcFinality,
+    pub usd_limit: U128,
+}
+
 #[near(contract_state)]
 #[derive(PanicOnDefault)]
 pub struct MpcOmniProver {
     pub mpc_contract_id: AccountId,
+    /// The most secure finality per chain: no volume limit.
     pub finalities: HashMap<ChainKind, MpcFinality>,
+    /// Fastest first.
+    pub fast_finalities: HashMap<ChainKind, Vec<FastFinality>>,
 }
 
 #[near]
@@ -78,6 +92,7 @@ impl MpcOmniProver {
         Self {
             mpc_contract_id,
             finalities,
+            fast_finalities: HashMap::new(),
         }
     }
 
@@ -88,6 +103,39 @@ impl MpcOmniProver {
     #[private]
     pub fn set_finality(&mut self, chain_kind: ChainKind, finality: MpcFinality) {
         self.finalities.insert(chain_kind, finality);
+    }
+
+    pub fn get_fast_finalities(&self, chain_kind: ChainKind) -> Vec<FastFinality> {
+        self.fast_finalities
+            .get(&chain_kind)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[private]
+    pub fn set_fast_finalities(
+        &mut self,
+        chain_kind: ChainKind,
+        fast_finalities: Vec<FastFinality>,
+    ) {
+        require!(
+            fast_finalities
+                .windows(2)
+                .all(|pair| pair[0].usd_limit.0 <= pair[1].usd_limit.0),
+            "ERR_LIMITS_MUST_NOT_DECREASE"
+        );
+        self.fast_finalities.insert(chain_kind, fast_finalities);
+    }
+
+    /// The finality the relayer should request from MPC for this transfer.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn get_finality(&self, token: OmniAddress, amount: U128, block_height: u64) -> MpcFinality {
+        // TODO: pick the first fast finality whose volume window fits `amount`.
+        let _ = (amount, block_height);
+        self.finalities
+            .get(&token.get_chain())
+            .near_expect(ProverError::UnsupportedChain)
+            .clone()
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -102,15 +150,7 @@ impl MpcOmniProver {
         let chain_kind = Self::request_to_chain_kind(&payload_v1.request)
             .near_expect(ProverError::UnsupportedChain);
 
-        let finality = self
-            .finalities
-            .get(&chain_kind)
-            .near_expect(ProverError::UnsupportedChain);
-
-        require!(
-            Self::request_matches_finality(&payload_v1.request, finality),
-            ProverError::FinalityMismatch.as_ref()
-        );
+        let usd_limit = self.usd_limit_for_request(chain_kind, &payload_v1.request);
 
         let request_args = Self::build_request_args(&sign_payload);
 
@@ -121,7 +161,7 @@ impl MpcOmniProver {
             .then(
                 Self::ext(near_sdk::env::current_account_id())
                     .with_static_gas(VERIFY_CALLBACK_GAS)
-                    .verify_callback(args.proof_kind, args.sign_payload, chain_kind),
+                    .verify_callback(args.proof_kind, args.sign_payload, chain_kind, usd_limit),
             )
     }
 
@@ -134,6 +174,7 @@ impl MpcOmniProver {
         #[serializer(borsh)] proof_kind: ProofKind,
         #[serializer(borsh)] sign_payload_bytes: Vec<u8>,
         #[serializer(borsh)] chain_kind: ChainKind,
+        #[serializer(borsh)] usd_limit: Option<u128>,
         #[callback_result] call_result: Result<
             VerifyForeignTransactionResponse,
             near_sdk::PromiseError,
@@ -154,14 +195,46 @@ impl MpcOmniProver {
 
         let ForeignTxSignPayload::V1(ref payload_v1) = sign_payload;
 
-        match chain_kind {
+        let result = match chain_kind {
             ChainKind::Strk => Self::parse_starknet_result(proof_kind, chain_kind, payload_v1),
             ChainKind::Aptos => Self::parse_aptos_result(proof_kind, payload_v1),
             _ => {
                 let log_entry_data = Self::extract_evm_log(payload_v1)?;
                 parse_evm_proof(proof_kind, chain_kind, log_entry_data)
             }
+        }?;
+
+        if usd_limit.is_some() {
+            // TODO: check and bump the volume window.
+            return Err("ERR_FAST_FINALITY_NOT_SUPPORTED".to_string());
         }
+
+        Ok(result)
+    }
+
+    /// `None` for the most secure finality, the USD limit for a fast one.
+    fn usd_limit_for_request(
+        &self,
+        chain_kind: ChainKind,
+        request: &ForeignChainRpcRequest,
+    ) -> Option<u128> {
+        let finality = self
+            .finalities
+            .get(&chain_kind)
+            .near_expect(ProverError::UnsupportedChain);
+        if Self::request_matches_finality(request, finality) {
+            return None;
+        }
+
+        let fast = self
+            .fast_finalities
+            .get(&chain_kind)
+            .and_then(|fast| {
+                fast.iter()
+                    .find(|fast| Self::request_matches_finality(request, &fast.finality))
+            })
+            .near_expect(ProverError::FinalityMismatch);
+        Some(fast.usd_limit.0)
     }
 
     fn build_request_args(
