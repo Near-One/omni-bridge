@@ -22,7 +22,7 @@ use omni_types::{
     evm::events::parse_evm_proof,
     mpc_types::MpcFinality,
     prover_args::MpcVerifyProofArgs,
-    prover_result::{ProofKind, ProverResult},
+    prover_result::{ProofKind, ProverResult, ProverResultWithHeight},
     starknet::events::parse_starknet_proof,
     ChainKind,
 };
@@ -92,7 +92,68 @@ impl MpcOmniProver {
 
     #[allow(clippy::needless_pass_by_value)]
     pub fn verify_proof(&self, #[serializer(borsh)] input: Vec<u8>) -> Promise {
-        let args = MpcVerifyProofArgs::try_from_slice(&input).near_expect(ProverError::ParseArgs);
+        let (mpc_promise, args, chain_kind) = self.start_mpc_verification(&input);
+
+        mpc_promise.then(
+            Self::ext(near_sdk::env::current_account_id())
+                .with_static_gas(VERIFY_CALLBACK_GAS)
+                .verify_callback(args.proof_kind, args.sign_payload, chain_kind),
+        )
+    }
+
+    /// Like `verify_proof`, but also returns the block height.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn verify_proof_v2(&self, #[serializer(borsh)] input: Vec<u8>) -> Promise {
+        let (mpc_promise, args, chain_kind) = self.start_mpc_verification(&input);
+
+        mpc_promise.then(
+            Self::ext(near_sdk::env::current_account_id())
+                .with_static_gas(VERIFY_CALLBACK_GAS)
+                .verify_callback_v2(args.proof_kind, args.sign_payload, chain_kind),
+        )
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    #[private]
+    #[handle_result]
+    #[result_serializer(borsh)]
+    pub fn verify_callback(
+        &self,
+        #[serializer(borsh)] proof_kind: ProofKind,
+        #[serializer(borsh)] sign_payload_bytes: Vec<u8>,
+        #[serializer(borsh)] chain_kind: ChainKind,
+        #[callback_result] call_result: Result<
+            VerifyForeignTransactionResponse,
+            near_sdk::PromiseError,
+        >,
+    ) -> Result<ProverResult, String> {
+        Self::check_response_and_parse(proof_kind, &sign_payload_bytes, chain_kind, call_result)
+            .map(|(result, _block_height)| result)
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    #[private]
+    #[handle_result]
+    #[result_serializer(borsh)]
+    pub fn verify_callback_v2(
+        &self,
+        #[serializer(borsh)] proof_kind: ProofKind,
+        #[serializer(borsh)] sign_payload_bytes: Vec<u8>,
+        #[serializer(borsh)] chain_kind: ChainKind,
+        #[callback_result] call_result: Result<
+            VerifyForeignTransactionResponse,
+            near_sdk::PromiseError,
+        >,
+    ) -> Result<ProverResultWithHeight, String> {
+        Self::check_response_and_parse(proof_kind, &sign_payload_bytes, chain_kind, call_result)
+            .map(|(result, block_height)| ProverResultWithHeight {
+                result,
+                block_height,
+            })
+    }
+
+    fn start_mpc_verification(&self, input: &[u8]) -> (Promise, MpcVerifyProofArgs, ChainKind) {
+        let args = MpcVerifyProofArgs::try_from_slice(input).near_expect(ProverError::ParseArgs);
 
         let sign_payload = ForeignTxSignPayload::try_from_slice(&args.sign_payload)
             .near_expect(ProverError::ParseArgs);
@@ -114,34 +175,23 @@ impl MpcOmniProver {
 
         let request_args = Self::build_request_args(&sign_payload);
 
-        ext_mpc_contract::ext(self.mpc_contract_id.clone())
+        let mpc_promise = ext_mpc_contract::ext(self.mpc_contract_id.clone())
             .with_static_gas(VERIFY_FOREIGN_TX_GAS)
             .with_attached_deposit(ONE_YOCTO)
-            .verify_foreign_transaction(request_args)
-            .then(
-                Self::ext(near_sdk::env::current_account_id())
-                    .with_static_gas(VERIFY_CALLBACK_GAS)
-                    .verify_callback(args.proof_kind, args.sign_payload, chain_kind),
-            )
+            .verify_foreign_transaction(request_args);
+
+        (mpc_promise, args, chain_kind)
     }
 
-    #[allow(clippy::needless_pass_by_value)]
-    #[private]
-    #[handle_result]
-    #[result_serializer(borsh)]
-    pub fn verify_callback(
-        &self,
-        #[serializer(borsh)] proof_kind: ProofKind,
-        #[serializer(borsh)] sign_payload_bytes: Vec<u8>,
-        #[serializer(borsh)] chain_kind: ChainKind,
-        #[callback_result] call_result: Result<
-            VerifyForeignTransactionResponse,
-            near_sdk::PromiseError,
-        >,
-    ) -> Result<ProverResult, String> {
+    fn check_response_and_parse(
+        proof_kind: ProofKind,
+        sign_payload_bytes: &[u8],
+        chain_kind: ChainKind,
+        call_result: Result<VerifyForeignTransactionResponse, near_sdk::PromiseError>,
+    ) -> Result<(ProverResult, Option<u64>), String> {
         let mpc_response = call_result.map_err(|_| ProverError::InvalidProof.to_string())?;
 
-        let sign_payload = ForeignTxSignPayload::try_from_slice(&sign_payload_bytes)
+        let sign_payload = ForeignTxSignPayload::try_from_slice(sign_payload_bytes)
             .map_err(|_| ProverError::ParseArgs.to_string())?;
 
         let expected_hash = sign_payload
@@ -154,13 +204,28 @@ impl MpcOmniProver {
 
         let ForeignTxSignPayload::V1(ref payload_v1) = sign_payload;
 
-        match chain_kind {
+        let result = match chain_kind {
             ChainKind::Strk => Self::parse_starknet_result(proof_kind, chain_kind, payload_v1),
             ChainKind::Aptos => Self::parse_aptos_result(proof_kind, payload_v1),
             _ => {
                 let log_entry_data = Self::extract_evm_log(payload_v1)?;
                 parse_evm_proof(proof_kind, chain_kind, log_entry_data)
             }
+        }?;
+
+        Ok((result, Self::extract_block_height(payload_v1)))
+    }
+
+    /// `None` for Aptos: its events carry no block height.
+    fn extract_block_height(payload: &ForeignTxSignPayloadV1) -> Option<u64> {
+        match payload.values.first()? {
+            ExtractedValue::EvmExtractedValue(EvmExtractedValue::Log(evm_log)) => {
+                Some(evm_log.block_number)
+            }
+            ExtractedValue::StarknetExtractedValue(StarknetExtractedValue::Log(starknet_log)) => {
+                Some(starknet_log.block_number)
+            }
+            _ => None,
         }
     }
 

@@ -102,6 +102,15 @@ pub enum ProverResult {
     LogMetadata(LogMetadataMessage),
 }
 
+/// Returned by `verify_proof_v2`.
+#[near(serializers=[borsh, json])]
+#[derive(Debug, Clone)]
+pub struct ProverResultWithHeight {
+    pub result: ProverResult,
+    /// `None` if the prover cannot tell.
+    pub block_height: Option<u64>,
+}
+
 #[near(serializers=[borsh, json])]
 #[derive(Debug, Clone, Copy, Eq, PartialEq, IntoPrimitive)]
 #[repr(u8)]

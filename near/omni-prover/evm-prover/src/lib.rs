@@ -8,7 +8,7 @@ use omni_types::evm::header::BlockHeader;
 use omni_types::evm::receipt::{LogEntry, Receipt};
 use omni_types::prover_args::EvmVerifyProofArgs;
 use omni_types::prover_result::ProofKind;
-use omni_types::prover_result::ProverResult;
+use omni_types::prover_result::{ProverResult, ProverResultWithHeight};
 use omni_types::utils::keccak256;
 use omni_types::ChainKind;
 use rlp::Rlp;
@@ -17,6 +17,13 @@ const VERIFY_PROOF_CALLBACK_GAS: Gas = Gas::from_tgas(5);
 const BLOCK_HASH_SAFE_GAS: Gas = Gas::from_tgas(5);
 
 type H256 = [u8; 32];
+
+struct VerifiedReceipt {
+    kind: ProofKind,
+    log_entry_data: Vec<u8>,
+    block_height: u64,
+    block_hash: H256,
+}
 
 /// Defines an interface to call `EthClient` contract to get the safe block hash for a given block
 /// number. It returns Some(hash) if the block hash is present in the safe canonical chain, or
@@ -57,7 +64,105 @@ impl EvmProver {
     #[allow(clippy::needless_pass_by_value)]
     #[handle_result]
     pub fn verify_proof(&self, #[serializer(borsh)] input: Vec<u8>) -> Result<Promise, String> {
-        let args = EvmVerifyProofArgs::try_from_slice(&input)
+        let proof = Self::verify_receipt_in_block(&input)?;
+
+        // Verify block header was in the bridge
+        Ok(self.block_hash_safe(proof.block_height).then(
+            Self::ext(env::current_account_id())
+                .with_static_gas(VERIFY_PROOF_CALLBACK_GAS)
+                .verify_proof_callback(proof.kind, proof.log_entry_data, proof.block_hash),
+        ))
+    }
+
+    /// Like `verify_proof`, but also returns the block height.
+    ///
+    /// # Errors
+    ///
+    /// This function will return an error if the proof is invalid.
+    #[allow(clippy::needless_pass_by_value)]
+    #[handle_result]
+    pub fn verify_proof_v2(&self, #[serializer(borsh)] input: Vec<u8>) -> Result<Promise, String> {
+        let proof = Self::verify_receipt_in_block(&input)?;
+
+        Ok(self.block_hash_safe(proof.block_height).then(
+            Self::ext(env::current_account_id())
+                .with_static_gas(VERIFY_PROOF_CALLBACK_GAS)
+                .verify_proof_v2_callback(
+                    proof.kind,
+                    proof.log_entry_data,
+                    proof.block_hash,
+                    proof.block_height,
+                ),
+        ))
+    }
+
+    /// # Errors
+    ///
+    /// This function will return an error if the block hash is not valid.
+    #[allow(clippy::needless_pass_by_value)]
+    #[private]
+    #[handle_result]
+    #[result_serializer(borsh)]
+    pub fn verify_proof_callback(
+        &mut self,
+        #[serializer(borsh)] kind: ProofKind,
+        #[serializer(borsh)] log_entry_data: Vec<u8>,
+        #[serializer(borsh)] expected_block_hash: H256,
+        #[callback]
+        #[serializer(borsh)]
+        block_hash: Option<H256>,
+    ) -> Result<ProverResult, String> {
+        self.check_block_hash_and_parse(kind, log_entry_data, expected_block_hash, block_hash)
+    }
+
+    /// # Errors
+    ///
+    /// This function will return an error if the block hash is not valid.
+    #[allow(clippy::needless_pass_by_value)]
+    #[private]
+    #[handle_result]
+    #[result_serializer(borsh)]
+    pub fn verify_proof_v2_callback(
+        &mut self,
+        #[serializer(borsh)] kind: ProofKind,
+        #[serializer(borsh)] log_entry_data: Vec<u8>,
+        #[serializer(borsh)] expected_block_hash: H256,
+        #[serializer(borsh)] block_height: u64,
+        #[callback]
+        #[serializer(borsh)]
+        block_hash: Option<H256>,
+    ) -> Result<ProverResultWithHeight, String> {
+        let result =
+            self.check_block_hash_and_parse(kind, log_entry_data, expected_block_hash, block_hash)?;
+
+        Ok(ProverResultWithHeight {
+            result,
+            block_height: Some(block_height),
+        })
+    }
+
+    fn block_hash_safe(&self, block_height: u64) -> Promise {
+        evm_client::ext(self.light_client.clone())
+            .with_static_gas(BLOCK_HASH_SAFE_GAS)
+            .block_hash_safe(block_height)
+    }
+
+    fn check_block_hash_and_parse(
+        &self,
+        kind: ProofKind,
+        log_entry_data: Vec<u8>,
+        expected_block_hash: H256,
+        block_hash: Option<H256>,
+    ) -> Result<ProverResult, String> {
+        if block_hash != Some(expected_block_hash) {
+            return Err(ProverError::InvalidBlockHash.to_string());
+        }
+
+        parse_evm_proof(kind, self.chain_kind, log_entry_data)
+    }
+
+    fn verify_receipt_in_block(input: &[u8]) -> Result<VerifiedReceipt, String> {
+        let args = EvmVerifyProofArgs::try_from_slice(input)
             .map_err(|_| ProverError::ParseArgs.to_string())?;
 
         let evm_proof = args.proof;
@@ -81,45 +186,15 @@ impl EvmProver {
             return Err(ProverError::InvalidProof.to_string());
         }
 
-        // Verify block header was in the bridge
-        Ok(evm_client::ext(self.light_client.clone())
-            .with_static_gas(BLOCK_HASH_SAFE_GAS)
-            .block_hash_safe(header.number.as_u64())
-            .then(
-                Self::ext(env::current_account_id())
-                    .with_static_gas(VERIFY_PROOF_CALLBACK_GAS)
-                    .verify_proof_callback(
-                        args.proof_kind,
-                        evm_proof.log_entry_data,
-                        header
-                            .hash
-                            .ok_or_else(|| ProverError::HashNotSet.to_string())?
-                            .0,
-                    ),
-            ))
-    }
-
-    /// # Errors
-    ///
-    /// This function will return an error if the block hash is not valid.
-    #[allow(clippy::needless_pass_by_value)]
-    #[private]
-    #[handle_result]
-    #[result_serializer(borsh)]
-    pub fn verify_proof_callback(
-        &mut self,
-        #[serializer(borsh)] kind: ProofKind,
-        #[serializer(borsh)] log_entry_data: Vec<u8>,
-        #[serializer(borsh)] expected_block_hash: H256,
-        #[callback]
-        #[serializer(borsh)]
-        block_hash: Option<H256>,
-    ) -> Result<ProverResult, String> {
-        if block_hash != Some(expected_block_hash) {
-            return Err(ProverError::InvalidBlockHash.to_string());
-        }
-
-        parse_evm_proof(kind, self.chain_kind, log_entry_data)
+        Ok(VerifiedReceipt {
+            kind: args.proof_kind,
+            log_entry_data: evm_proof.log_entry_data,
+            block_height: header.number.as_u64(),
+            block_hash: header
+                .hash
+                .ok_or_else(|| ProverError::HashNotSet.to_string())?
+                .0,
+        })
     }
 
     /// Verify the proof recursively traversing through the key.

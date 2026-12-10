@@ -11,6 +11,7 @@ members = [
     "omni-prover/wormhole-omni-prover-proxy",
     "omni-prover/evm-prover",
     "omni-prover/mpc-omni-prover",
+    "omni-prover/prover-aggregator",
     "omni-token",
     "omni-types",
     "omni-tests",
