@@ -21,7 +21,6 @@ pub enum BridgeError {
     InvalidFee,
     InvalidMaxGasFee,
     InvalidMetadata,
-    InvalidMessage,
     InvalidProof,
     InvalidProofMessage,
     InvalidRecipientAddress,
@@ -129,7 +128,6 @@ pub enum TypesError {
     InvalidHex,
     InvalidHexLength,
     StringTooLong,
-    BytesTooLong,
     NonPlainString,
 }
 

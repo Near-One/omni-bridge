@@ -5,7 +5,7 @@ use crate::{
         DeployTokenMessage, FinTransferMessage, InitTransferMessage, LogMetadataMessage, ProofKind,
         ProverResult,
     },
-    stringify, BoundedString, ChainKind, Fee, OmniAddress, TransferMsg, H160,
+    stringify, ChainKind, Fee, OmniAddress, TokenName, TokenSymbol, TransferMsg, H160,
 };
 
 sol! {
@@ -164,8 +164,8 @@ impl TryFromLog<Log<LogMetadata>> for LogMetadataMessage {
                 chain_kind,
                 H160(event.data.tokenAddress.into()),
             )?,
-            name: BoundedString::new(event.data.name).map_err(stringify)?,
-            symbol: BoundedString::new(event.data.symbol).map_err(stringify)?,
+            name: TokenName::new(event.data.name).map_err(stringify)?,
+            symbol: TokenSymbol::new(event.data.symbol).map_err(stringify)?,
             decimals: event.data.decimals,
 
             emitter_address: OmniAddress::new_from_evm_address(

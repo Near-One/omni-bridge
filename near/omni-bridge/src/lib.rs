@@ -25,10 +25,10 @@ use omni_types::mpc_types::SignatureResponse;
 use omni_types::near_events::OmniBridgeEvent;
 use omni_types::prover_result::{InitTransferMessage, ProofMessage, ProverResult};
 use omni_types::{
-    get_native_token_address, BasicMetadata, BoundedBytes, BoundedString, BridgeOnTransferMsg,
-    ChainKind, DestinationChainMsg, Fee, InitTransferMsg, MetadataPayload, Nonce, OmniAddress,
-    PayloadType, SignRequest, TokenName, TokenSymbol, TransferId, TransferIdKind, TransferMessage,
-    TransferMessagePayload, TransferMsg, UnifiedTransferId, UtxoFinTransferMsg, H160,
+    get_native_token_address, BasicMetadata, BridgeOnTransferMsg, ChainKind, DestinationChainMsg,
+    Fee, InitTransferMsg, MetadataPayload, Nonce, OmniAddress, PayloadType, SignRequest, TokenName,
+    TokenSymbol, TransferId, TransferIdKind, TransferMessage, TransferMessagePayload, TransferMsg,
+    UnifiedTransferId, UtxoFinTransferMsg, H160,
 };
 use omni_utils::macros::trusted_relayer;
 use omni_utils::near_expect::NearExpect;
@@ -347,8 +347,8 @@ impl Contract {
                 .to_string()
                 .parse()
                 .near_expect(BridgeError::InvalidMetadata),
-            name: BoundedString::new(metadata.name).near_expect(BridgeError::InvalidMetadata),
-            symbol: BoundedString::new(metadata.symbol).near_expect(BridgeError::InvalidMetadata),
+            name: TokenName::new(metadata.name).near_expect(BridgeError::InvalidMetadata),
+            symbol: TokenSymbol::new(metadata.symbol).near_expect(BridgeError::InvalidMetadata),
             decimals: metadata.decimals,
         };
 
@@ -453,7 +453,7 @@ impl Contract {
             amount: U128(amount_to_transfer),
             recipient: transfer_message.recipient,
             fee_recipient,
-            message: BoundedBytes::new(message).near_expect(BridgeError::InvalidMessage),
+            message,
         };
 
         let payload = near_sdk::env::keccak256_array(

@@ -9,7 +9,8 @@ use {
             DeployTokenMessage, FinTransferMessage, InitTransferMessage, LogMetadataMessage,
             ProofKind,
         },
-        stringify, BoundedString, ChainKind, Fee, Nonce, OmniAddress, TransferId, TransferMsg,
+        stringify, ChainKind, Fee, Nonce, OmniAddress, TokenName, TokenSymbol, TransferId,
+        TransferMsg,
     },
 };
 
@@ -283,8 +284,8 @@ impl TryInto<LogMetadataMessage> for ParsedVAA {
 
         Ok(LogMetadataMessage {
             token_address: parsed_payload.token_address,
-            name: BoundedString::new(parsed_payload.name).map_err(stringify)?,
-            symbol: BoundedString::new(parsed_payload.symbol).map_err(stringify)?,
+            name: TokenName::new(parsed_payload.name).map_err(stringify)?,
+            symbol: TokenSymbol::new(parsed_payload.symbol).map_err(stringify)?,
             decimals: parsed_payload.decimals,
             emitter_address: OmniAddress::new_from_slice(emitter_chain, &self.emitter_address)?,
         })

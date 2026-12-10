@@ -7,7 +7,7 @@ mod tests {
     };
     use near_workspaces::{result::ExecutionSuccess, types::NearToken, AccountId};
     use omni_types::{
-        near_events::OmniBridgeEvent, BoundedString, BridgeOnTransferMsg, ChainKind, Fee,
+        near_events::OmniBridgeEvent, BridgeOnTransferMsg, ChainKind, ExternalId, Fee,
         InitTransferMsg, OmniAddress, TransferId, TransferMessage, TransferMessageStorageAccount,
         TransferMsg,
     };
@@ -500,10 +500,10 @@ mod tests {
             fee,
             recipient: eth_eoa_address(),
             msg: None,
-            external_id: Some(BoundedString::new("external-id-a").unwrap()),
+            external_id: Some(ExternalId::new("external-id-a").unwrap()),
         };
         let msg_b = InitTransferMsg {
-            external_id: Some(BoundedString::new("external-id-b").unwrap()),
+            external_id: Some(ExternalId::new("external-id-b").unwrap()),
             ..msg_a.clone()
         };
 

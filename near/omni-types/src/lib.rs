@@ -6,13 +6,12 @@ use core::str::FromStr;
 use near_sdk::json_types::{U128, U64};
 use near_sdk::serde::{Deserialize, Serialize};
 use near_sdk::serde_with::hex::Hex;
-use near_sdk::{near, serde_json, AccountId};
+use near_sdk::{near, serde_json, AccountId, BoundedString};
 use num_enum::IntoPrimitive;
 use schemars::JsonSchema;
 use sol_address::SolAddress;
 
 pub mod aptos;
-pub mod bounded_string;
 pub mod btc;
 pub mod errors;
 pub mod evm;
@@ -20,6 +19,7 @@ pub mod hex_types;
 pub mod locker_args;
 pub mod mpc_types;
 pub mod near_events;
+pub mod plain_string;
 pub mod prover_args;
 pub mod prover_result;
 pub mod sol_address;
@@ -29,11 +29,11 @@ pub mod utils;
 #[cfg(test)]
 mod tests;
 
-pub use bounded_string::{BoundedBytes, BoundedString, PlainString};
 pub use errors::{
     BridgeError, OmniError, ProverError, StorageBalanceError, StorageError, TokenError, TypesError,
 };
 pub use hex_types::{H160, H256};
+pub use plain_string::PlainString;
 
 #[near(serializers = [borsh, json])]
 #[derive(
@@ -196,7 +196,6 @@ pub type UtxoTxHash = PlainString<64>;
 pub type TokenName = BoundedString<256>;
 pub type TokenSymbol = BoundedString<128>;
 pub type TokenAddressStr = PlainString<128>;
-pub type DestinationMsgBytes = BoundedBytes<1024>;
 
 pub const ZERO_ACCOUNT_ID: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
@@ -711,7 +710,7 @@ pub struct TransferMessagePayload {
     pub recipient: OmniAddress,
     pub fee_recipient: Option<AccountId>,
     #[serde(default)]
-    pub message: DestinationMsgBytes,
+    pub message: Vec<u8>,
 }
 
 impl TransferMessagePayload {

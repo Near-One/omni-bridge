@@ -2,7 +2,7 @@ use crate::{
     prover_result::{
         DeployTokenMessage, FinTransferMessage, InitTransferMessage, LogMetadataMessage,
     },
-    stringify, BoundedString, ChainKind, Fee, OmniAddress, TransferMsg, H256,
+    stringify, ChainKind, Fee, OmniAddress, TokenName, TokenSymbol, TransferMsg, H256,
 };
 
 /// Precomputed `sn_keccak("InitTransfer")` — keccak256 masked to 250 bits.
@@ -200,8 +200,8 @@ pub fn parse_log_metadata(
     let token_address = OmniAddress::Strk(H256(keys[1]));
 
     let mut cursor = FeltCursor::new(data);
-    let name = BoundedString::new(cursor.read_byte_array()?).map_err(stringify)?;
-    let symbol = BoundedString::new(cursor.read_byte_array()?).map_err(stringify)?;
+    let name = TokenName::new(cursor.read_byte_array()?).map_err(stringify)?;
+    let symbol = TokenSymbol::new(cursor.read_byte_array()?).map_err(stringify)?;
     let decimals: u8 = cursor.read_u64()?.try_into().map_err(stringify)?;
 
     let emitter_address = OmniAddress::Strk(H256(*from_address));

@@ -32,8 +32,8 @@ overflow-checks = true
 
 [workspace.dependencies]
 cargo-near-build = "0.9.0"
-near-sdk = "=5.29.1"
-near-contract-standards = "=5.29.1"
+near-sdk = "=5.32.1"
+near-contract-standards = "=5.32.1"
 hex = "0.4.2"
 borsh = "1.6.0"
 serde = { version = "1.0.200", features = ["derive"] }
@@ -42,7 +42,7 @@ omni-utils = { git = "https://github.com/near-one/omni-utils", rev = "7ea4154c66
 omni-types = { path = "omni-types" }
 strum = "0.27.2"
 strum_macros = "0.27.1"
-near-workspaces = "0.22.2"
+near-workspaces = "0.24"
 num_enum = "0.7.3"
 tokio = "1.40"
 anyhow = "1"
