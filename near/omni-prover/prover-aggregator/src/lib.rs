@@ -43,7 +43,6 @@ enum StorageKey {
     CountedTransfers,
 }
 
-// TODO: `verify_proof_v2` in wormhole.
 #[ext_contract(ext_prover)]
 pub trait Prover {
     fn verify_proof_v2(&self, #[serializer(borsh)] input: Vec<u8>);
@@ -69,7 +68,6 @@ pub struct ProverAggregator {
     pub usd_volume: BatchAmountRing,
     /// Transfers already in `usd_volume`, so a retry is not counted twice.
     pub counted_transfers: LookupSet<TransferId>,
-    // TODO: per-token limits.
 }
 
 #[near]
@@ -149,7 +147,7 @@ impl ProverAggregator {
         if let Some(usd_limit) = usd_limit {
             let block_height = block_height.ok_or("ERR_NO_BLOCK_HEIGHT")?;
 
-            // TODO: other proof kinds through limited provers.
+            // Other proof kinds are rare: they wait for the last prover.
             let ProverResult::InitTransfer(transfer) = &result else {
                 return Err("ERR_ONLY_INIT_TRANSFER_VIA_FAST_PROVER".to_owned());
             };
@@ -212,8 +210,6 @@ impl ProverAggregator {
     pub fn set_bridge_account_id(&mut self, bridge_account_id: AccountId) {
         self.bridge_account_id = bridge_account_id;
     }
-
-    // TODO: change `batch_size` / `window_blocks`.
 
     pub fn get_bridge_account_id(&self) -> AccountId {
         self.bridge_account_id.clone()
