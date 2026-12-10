@@ -11,15 +11,16 @@
 use borsh::BorshDeserialize;
 use near_plugins::{access_control, access_control_any, AccessControlRole, AccessControllable};
 use near_sdk::borsh::BorshSerialize;
-use near_sdk::collections::LookupMap;
+use near_sdk::collections::{LookupMap, LookupSet};
 use near_sdk::json_types::U128;
 use near_sdk::serde::{Deserialize, Serialize};
 use near_sdk::{
     env, ext_contract, near, require, AccountId, BorshStorageKey, Gas, PanicOnDefault, Promise,
     PromiseError,
 };
+use omni_types::prover_args::AggregatorVerifyProofArgs;
 use omni_types::prover_result::{ProverResult, ProverResultWithHeight};
-use omni_types::OmniAddress;
+use omni_types::{OmniAddress, TransferId};
 
 use crate::ring::BatchAmountRing;
 
@@ -46,6 +47,7 @@ pub enum Role {
 #[borsh(crate = "near_sdk::borsh")]
 enum StorageKey {
     TokenPrices,
+    CountedTransfers,
 }
 
 /// Like `verify_proof`, but returns `ProverResultWithHeight`.
@@ -53,15 +55,6 @@ enum StorageKey {
 #[ext_contract(ext_prover)]
 pub trait Prover {
     fn verify_proof_v2(&self, #[serializer(borsh)] input: Vec<u8>);
-}
-
-/// TODO: move to `omni_types::prover_args`.
-#[near(serializers = [borsh])]
-pub struct AggregatorVerifyProofArgs {
-    /// One of `provers`. An account, not an index, so the list can change
-    /// without changing the relayer.
-    pub prover_account_id: AccountId,
-    pub prover_args: Vec<u8>,
 }
 
 #[near(serializers = [borsh, json])]
@@ -78,6 +71,9 @@ pub struct ProverConfig {
 #[derive(PanicOnDefault)]
 #[access_control(role_type(Role))]
 pub struct ProverAggregator {
+    /// The only account allowed to call `verify_proof`, so nobody else can use
+    /// up the volume limits.
+    pub bridge_account_id: AccountId,
     /// From the fastest and least secure to the most secure, with
     /// non-decreasing limits. The last one has no limit.
     pub provers: Vec<ProverConfig>,
@@ -87,8 +83,11 @@ pub struct ProverAggregator {
     /// USD value (× 10^6) bridged through the non-last provers, per batch of
     /// source blocks.
     pub usd_volume: BatchAmountRing,
-    // TODO: bridge account id (the only allowed caller).
-    // TODO: dedup by (origin_chain, origin_nonce).
+    /// Transfers whose volume is already in `usd_volume`, so a retry of the
+    /// same transfer does not use the limit again. Same key as the bridge's
+    /// `finalised_transfers`. Grows with every transfer through a non-last
+    /// prover; the storage is paid from this contract's balance.
+    pub counted_transfers: LookupSet<TransferId>,
     // TODO: per-token limits.
 }
 
@@ -97,16 +96,23 @@ impl ProverAggregator {
     /// The caller becomes the super admin and gets the DAO role, as in the bridge.
     #[init]
     #[must_use]
-    pub fn init(provers: Vec<ProverConfig>, batch_size: u64, window_blocks: u64) -> Self {
+    pub fn init(
+        bridge_account_id: AccountId,
+        provers: Vec<ProverConfig>,
+        batch_size: u64,
+        window_blocks: u64,
+    ) -> Self {
         assert_valid_provers(&provers);
 
         let mut contract = Self {
+            bridge_account_id,
             provers,
             token_prices: LookupMap::new(StorageKey::TokenPrices),
             usd_volume: BatchAmountRing::new(
                 batch_size,
                 BatchAmountRing::capacity_for(batch_size, window_blocks),
             ),
+            counted_transfers: LookupSet::new(StorageKey::CountedTransfers),
         };
 
         contract.acl_init_super_admin(env::predecessor_account_id());
@@ -116,7 +122,11 @@ impl ProverAggregator {
 
     #[allow(clippy::needless_pass_by_value)]
     pub fn verify_proof(&self, #[serializer(borsh)] input: Vec<u8>) -> Promise {
-        // TODO: only the bridge may call this.
+        require!(
+            env::predecessor_account_id() == self.bridge_account_id,
+            "ERR_ONLY_BRIDGE"
+        );
+
         let args = AggregatorVerifyProofArgs::try_from_slice(&input)
             .unwrap_or_else(|_| env::panic_str("ERR_PARSE_ARGS"));
 
@@ -165,7 +175,15 @@ impl ProverAggregator {
                 .usd_value(&transfer.token, transfer.amount.0)
                 .ok_or("ERR_TOKEN_HAS_NO_PRICE")?;
 
-            self.bump_and_check_volume(block_height, usd, usd_limit);
+            let transfer_id = TransferId {
+                origin_chain: transfer.sender.get_chain(),
+                origin_nonce: transfer.origin_nonce,
+            };
+            // Counted only the first time. If the check below panics, the
+            // insert is reverted together with everything else.
+            if self.counted_transfers.insert(&transfer_id) {
+                self.bump_and_check_volume(block_height, usd, usd_limit);
+            }
         }
 
         // The bridge gets the plain `ProverResult`, as from any other prover.
@@ -213,8 +231,17 @@ impl ProverAggregator {
         self.provers = provers;
     }
 
+    #[access_control_any(roles(Role::DAO))]
+    pub fn set_bridge_account_id(&mut self, bridge_account_id: AccountId) {
+        self.bridge_account_id = bridge_account_id;
+    }
+
     // TODO: change `batch_size` / `window_blocks`. The recorded volume cannot
     // be moved to new batches exactly, and dropping it would free the limit.
+
+    pub fn get_bridge_account_id(&self) -> AccountId {
+        self.bridge_account_id.clone()
+    }
 
     pub fn get_provers(&self) -> Vec<ProverConfig> {
         self.provers.clone()
@@ -271,7 +298,10 @@ pub(crate) mod tests {
     use near_sdk::json_types::U128;
     use near_sdk::test_utils::VMContextBuilder;
     use near_sdk::{testing_env, AccountId};
-    use omni_types::OmniAddress;
+    use omni_types::prover_result::{InitTransferMessage, ProverResult, ProverResultWithHeight};
+    use omni_types::{Fee, OmniAddress};
+
+    use omni_types::prover_args::AggregatorVerifyProofArgs;
 
     use super::{assert_valid_provers, usd_value, ProverAggregator, ProverConfig};
 
@@ -301,6 +331,7 @@ pub(crate) mod tests {
     pub(crate) fn aggregator() -> ProverAggregator {
         testing_env!(VMContextBuilder::new().build());
         let mut aggregator = ProverAggregator::init(
+            account("bridge"),
             vec![
                 prover("fast", Some(100)),
                 prover("safe", Some(200)),
@@ -311,6 +342,80 @@ pub(crate) mod tests {
         );
         aggregator.token_prices.insert(&token(), &PRICE_ONE_TO_ONE);
         aggregator
+    }
+
+    /// What a prover returns for a transfer of `amount` of `token()` from block 1000.
+    fn prover_result(origin_nonce: u64, amount: u128) -> ProverResultWithHeight {
+        ProverResultWithHeight {
+            result: ProverResult::InitTransfer(InitTransferMessage {
+                origin_nonce,
+                token: token(),
+                amount: U128(amount),
+                recipient: "near:alice.near".parse().unwrap(),
+                fee: Fee::default(),
+                sender: "eth:0x0000000000000000000000000000000000000003"
+                    .parse()
+                    .unwrap(),
+                msg: String::new(),
+                emitter_address: "eth:0x0000000000000000000000000000000000000004"
+                    .parse()
+                    .unwrap(),
+            }),
+            block_height: Some(1000),
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "ERR_ONLY_BRIDGE")]
+    fn verify_proof_from_other_than_the_bridge_panics() {
+        let aggregator = aggregator();
+        testing_env!(VMContextBuilder::new()
+            .predecessor_account_id(account("relayer"))
+            .build());
+        let args = AggregatorVerifyProofArgs {
+            prover_account_id: account("fast"),
+            prover_args: vec![],
+        };
+        let _ = aggregator.verify_proof(borsh::to_vec(&args).unwrap());
+    }
+
+    #[test]
+    fn callback_counts_a_transfer_only_once() {
+        let mut aggregator = aggregator();
+        assert!(aggregator
+            .verify_proof_callback(Some(100), Ok(prover_result(1, 60)))
+            .is_ok());
+        // A retry of the same transfer passes and does not use the limit again.
+        assert!(aggregator
+            .verify_proof_callback(Some(100), Ok(prover_result(1, 60)))
+            .is_ok());
+        // So 40 more still fit into 100.
+        assert!(aggregator
+            .verify_proof_callback(Some(100), Ok(prover_result(2, 40)))
+            .is_ok());
+        assert!(!aggregator.volume_window_satisfied(1000, 1, 100));
+    }
+
+    #[test]
+    #[should_panic(expected = "Volume limit exceeded for the batch window")]
+    fn callback_over_the_limit_panics() {
+        let mut aggregator = aggregator();
+        let _ = aggregator.verify_proof_callback(Some(100), Ok(prover_result(1, 101)));
+    }
+
+    #[test]
+    fn callback_needs_a_token_price_only_for_a_limited_prover() {
+        let mut aggregator = aggregator();
+        aggregator.token_prices.remove(&token());
+
+        let err = aggregator
+            .verify_proof_callback(Some(100), Ok(prover_result(1, 1)))
+            .unwrap_err();
+        assert_eq!(err, "ERR_TOKEN_HAS_NO_PRICE");
+
+        assert!(aggregator
+            .verify_proof_callback(None, Ok(prover_result(1, 1)))
+            .is_ok());
     }
 
     #[test]
