@@ -1,0 +1,48 @@
+lints.workspace = true
+
+[package]
+name = "defuse-intents-bridge-factory"
+version = "0.2.0"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[package.metadata.near.reproducible_build]
+image = "sourcescan/cargo-near:0.22.0-rust-1.97.1"
+image_digest = "sha256:7467038bdddc86484b73b416eeadce926ff59013e128e53dec5a19e1cb4b2234"
+passed_env = []
+container_build_command = [
+  "cargo",
+  "near",
+  "build",
+  "non-reproducible-wasm",
+  "--locked",
+  "--features=contract",
+  "--abi-features=abi,contract",
+]
+
+[dependencies]
+defuse-admin-utils.workspace = true
+defuse-intents-bridge-token.workspace = true
+
+near-contract-standards.workspace = true
+near-plugins.workspace = true
+near-sdk.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_with = { workspace = true, features = ["hex"] }
+
+schemars = { workspace = true, features = ["derive"], optional = true }
+
+[dev-dependencies]
+rstest.workspace = true
+
+[features]
+abi = ["dep:schemars"]
+
+contract = []
+
+[build-dependencies]
+cargo-near-build = { workspace = true, features = ["build_external"] }
