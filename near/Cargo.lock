@@ -2096,6 +2096,7 @@ dependencies = [
  "getrandom 0.2.16",
  "hex",
  "near-mpc-sdk",
+ "near-plugins",
  "near-sdk",
  "omni-types",
  "omni-utils",

@@ -745,8 +745,10 @@ fn arb_request(finality: EvmFinality) -> ForeignChainRpcRequest {
     })
 }
 
-fn prover_with_fast_arb() -> MpcOmniProver {
+/// Arbitrum: `Latest` up to 100 USD, batches of 10 blocks, a window of 30 blocks.
+pub(crate) fn prover_with_fast_arb() -> MpcOmniProver {
     let mut prover = MpcOmniProver::init("v1.signer".parse().unwrap());
+    prover.set_volume_window(ChainKind::Arb, 10, 30);
     prover.set_fast_finalities(
         ChainKind::Arb,
         vec![FastFinality {
@@ -776,16 +778,14 @@ fn test_usd_limit_for_request_fast_finality_has_limit() {
 }
 
 #[test]
-// `near_expect` panics without a message in unit tests.
-#[should_panic]
+#[should_panic(expected = "ERR_FINALITY_MISMATCH")]
 fn test_usd_limit_for_request_unlisted_finality_panics() {
     let prover = prover_with_fast_arb();
     prover.usd_limit_for_request(ChainKind::Arb, &arb_request(EvmFinality::Finalized));
 }
 
 #[test]
-// `near_expect` panics without a message in unit tests.
-#[should_panic]
+#[should_panic(expected = "ERR_FINALITY_MISMATCH")]
 fn test_usd_limit_for_request_without_fast_finalities_panics() {
     let prover = MpcOmniProver::init("v1.signer".parse().unwrap());
     prover.usd_limit_for_request(ChainKind::Arb, &arb_request(EvmFinality::Latest));
@@ -808,4 +808,49 @@ fn test_set_fast_finalities_decreasing_limits_panics() {
             },
         ],
     );
+}
+
+#[test]
+fn test_volume_window_chain_without_window_does_not_fit() {
+    let prover = prover_with_fast_arb();
+    assert!(!prover.volume_window_satisfied(ChainKind::Base, 1000, 1, 100));
+}
+
+#[test]
+fn test_volume_is_counted_per_chain() {
+    let mut prover = prover_with_fast_arb();
+    prover.set_volume_window(ChainKind::Base, 10, 30);
+    prover.bump_and_check_volume(ChainKind::Arb, 1000, 100, 100);
+    assert!(!prover.volume_window_satisfied(ChainKind::Arb, 1000, 1, 100));
+    assert!(prover.volume_window_satisfied(ChainKind::Base, 1000, 100, 100));
+}
+
+#[test]
+fn test_get_finality_token_without_price_gets_secure_finality() {
+    let prover = prover_with_fast_arb();
+    let token = OmniAddress::new_zero(ChainKind::Arb).unwrap();
+    assert_eq!(
+        prover.get_finality(token, U128(1), 1000),
+        MpcFinality::Evm(EvmFinality::Safe)
+    );
+}
+
+#[test]
+#[should_panic(expected = "Insufficient permissions")]
+fn test_set_fast_finalities_without_dao_role_panics() {
+    let mut prover = MpcOmniProver::init("v1.signer".parse().unwrap());
+    near_sdk::testing_env!(near_sdk::test_utils::VMContextBuilder::new()
+        .predecessor_account_id("stranger.near".parse().unwrap())
+        .build());
+    prover.set_fast_finalities(ChainKind::Arb, vec![]);
+}
+
+#[test]
+#[should_panic(expected = "Insufficient permissions")]
+fn test_set_volume_window_without_dao_role_panics() {
+    let mut prover = MpcOmniProver::init("v1.signer".parse().unwrap());
+    near_sdk::testing_env!(near_sdk::test_utils::VMContextBuilder::new()
+        .predecessor_account_id("stranger.near".parse().unwrap())
+        .build());
+    prover.set_volume_window(ChainKind::Arb, 10, 30);
 }
