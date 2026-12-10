@@ -22,6 +22,12 @@ container_build_command = ["cargo", "near", "build", "non-reproducible-wasm", "-
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-near-sdk.workspace = true
+# `legacy` for `near_sdk::collections::LookupMap`, as in the bridge:
+# `store::LookupMap` needs `Ord` keys, and `OmniAddress` is not `Ord`.
+near-sdk = { workspace = true, features = ["legacy"] }
+near-plugins.workspace = true
 borsh.workspace = true
 omni-types.workspace = true
+
+[dev-dependencies]
+near-sdk = { workspace = true, features = ["legacy", "unit-testing"] }

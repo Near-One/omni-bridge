@@ -3451,6 +3451,7 @@ name = "prover-aggregator"
 version = "0.4.19"
 dependencies = [
  "borsh",
+ "near-plugins",
  "near-sdk",
  "omni-types",
 ]
