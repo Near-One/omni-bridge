@@ -683,36 +683,52 @@ fn test_starknet_sepolia_verify_proof_args() {
 }
 
 #[test]
-fn test_init_default_finalities() {
-    let prover = MpcOmniProver::init("v1.signer".parse().unwrap());
+fn test_init_sets_given_finalities() {
+    let prover = MpcOmniProver::init(
+        "v1.signer".parse().unwrap(),
+        vec![
+            (ChainKind::Arb, MpcFinality::Evm(EvmFinality::Latest)),
+            (
+                ChainKind::Strk,
+                MpcFinality::Starknet(StarknetFinality::AcceptedOnL2),
+            ),
+        ],
+    );
 
-    for (chain_kind, finality) in [
-        (ChainKind::Abs, MpcFinality::Evm(EvmFinality::Latest)),
-        (ChainKind::Avax, MpcFinality::Evm(EvmFinality::Finalized)),
-        (ChainKind::Arb, MpcFinality::Evm(EvmFinality::Safe)),
-        (ChainKind::Pol, MpcFinality::Evm(EvmFinality::Finalized)),
-        (
-            ChainKind::HyperEvm,
-            MpcFinality::Evm(EvmFinality::Finalized),
-        ),
-        (ChainKind::Base, MpcFinality::Evm(EvmFinality::Safe)),
-        (ChainKind::Bnb, MpcFinality::Evm(EvmFinality::Finalized)),
-        (
-            ChainKind::Strk,
-            MpcFinality::Starknet(StarknetFinality::AcceptedOnL2),
-        ),
-        (
-            ChainKind::Aptos,
-            MpcFinality::Aptos(AptosFinality::Committed),
-        ),
-    ] {
-        assert_eq!(
-            prover.finalities.get(&chain_kind),
-            Some(&finality),
-            "unexpected default finality for {chain_kind:?}"
-        );
-    }
-    assert_eq!(prover.finalities.len(), 9);
+    assert_eq!(
+        prover.finalities.get(&ChainKind::Arb),
+        Some(&MpcFinality::Evm(EvmFinality::Latest))
+    );
+    assert_eq!(
+        prover.finalities.get(&ChainKind::Strk),
+        Some(&MpcFinality::Starknet(StarknetFinality::AcceptedOnL2))
+    );
+    assert_eq!(prover.finalities.len(), 2);
+}
+
+#[test]
+fn test_dao_sets_and_removes_finality() {
+    // The `init` caller has the DAO role.
+    let mut prover = MpcOmniProver::init("v1.signer".parse().unwrap(), vec![]);
+
+    prover.set_finality(ChainKind::Base, MpcFinality::Evm(EvmFinality::Safe));
+    assert_eq!(
+        prover.finalities.get(&ChainKind::Base),
+        Some(&MpcFinality::Evm(EvmFinality::Safe))
+    );
+
+    prover.remove_finality(ChainKind::Base);
+    assert_eq!(prover.finalities.get(&ChainKind::Base), None);
+}
+
+#[test]
+#[should_panic(expected = "Insufficient permissions")]
+fn test_set_finality_needs_the_dao_role() {
+    let mut prover = MpcOmniProver::init("v1.signer".parse().unwrap(), vec![]);
+    near_sdk::testing_env!(near_sdk::test_utils::VMContextBuilder::new()
+        .predecessor_account_id("stranger.near".parse().unwrap())
+        .build());
+    prover.set_finality(ChainKind::Base, MpcFinality::Evm(EvmFinality::Safe));
 }
 
 #[test]

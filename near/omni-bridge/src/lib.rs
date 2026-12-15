@@ -6,6 +6,7 @@ use near_plugins::{
     Upgradable,
 };
 
+use fast_prover::FastProvers;
 use near_sdk::borsh::{self, BorshDeserialize, BorshSerialize};
 use near_sdk::collections::{LookupMap, LookupSet, UnorderedMap};
 use near_sdk::json_types::{Base64VecU8, U128};
@@ -39,6 +40,7 @@ use strum::IntoEnumIterator;
 use token_lock::LockAction;
 
 mod btc;
+mod fast_prover;
 mod migrate;
 mod storage;
 mod token_lock;
@@ -101,6 +103,10 @@ enum StorageKey {
     LockedTokens,
     DeployedTokensV2,
     _Relayers,
+    FastProvers,
+    TokenPrices,
+    FastInFlightUsd,
+    UnconfirmedTransfers,
 }
 
 #[derive(AccessControlRole, Deserialize, Serialize, Copy, Clone)]
@@ -121,6 +127,8 @@ pub enum Role {
     RelayerManager,
     UnpauseManager,
     TokenDeployer,
+    PriceOperator,
+    LimitReleaser,
 }
 
 #[ext_contract(ext_token)]
@@ -241,6 +249,7 @@ pub struct Contract {
     pub utxo_chain_connectors: HashMap<ChainKind, UTXOChainConfig>,
     pub migrated_tokens: LookupMap<AccountId, AccountId>,
     pub locked_tokens: LookupMap<(ChainKind, AccountId), u128>,
+    pub fast_provers: FastProvers,
 }
 
 #[trusted_relayer(
@@ -297,6 +306,7 @@ impl Contract {
             utxo_chain_connectors: HashMap::new(),
             migrated_tokens: LookupMap::new(StorageKey::MigratedTokens),
             locked_tokens: LookupMap::new(StorageKey::LockedTokens),
+            fast_provers: FastProvers::new(),
         };
 
         contract.acl_init_super_admin(near_sdk::env::predecessor_account_id());
@@ -667,37 +677,19 @@ impl Contract {
             .validate_chain(chain_kind, self.factories.get(&chain_kind).as_ref())
             .unwrap_or_else(|err| env::panic_str(err.to_string().as_str()));
 
-        let decimals = self
-            .token_decimals
-            .get(&init_transfer.token)
-            .near_expect(BridgeError::TokenDecimalsNotFound);
-
-        let destination_nonce =
-            self.get_next_destination_nonce(init_transfer.recipient.get_chain());
-        let transfer_message = TransferMessage {
-            origin_nonce: init_transfer.origin_nonce,
-            token: init_transfer.token,
-            amount: Self::denormalize_amount(init_transfer.amount.0, decimals).into(),
-            recipient: init_transfer.recipient,
-            fee: Self::denormalize_fee(&init_transfer.fee, decimals),
-            sender: init_transfer.sender,
-            msg: init_transfer.msg,
-            destination_nonce,
-            origin_transfer_id: None,
-        };
-
-        if let OmniAddress::Near(recipient) = transfer_message.recipient.clone() {
-            self.process_fin_transfer_to_near(
-                recipient,
-                &predecessor_account_id,
-                transfer_message,
-                storage_deposit_actions,
-            )
-            .into()
-        } else {
-            self.process_fin_transfer_to_other_chain(predecessor_account_id, transfer_message);
-            PromiseOrValue::Value(destination_nonce)
+        // A transfer finalised through a fast prover is confirmed by this proof.
+        if self.confirm_fast_transfer(&init_transfer)
+            && self.is_transfer_finalised(fast_prover::transfer_id_of(&init_transfer))
+        {
+            Self::refund(predecessor_account_id, env::attached_deposit());
+            return PromiseOrValue::Value(0);
         }
+
+        self.finalise_init_transfer(
+            init_transfer,
+            storage_deposit_actions,
+            predecessor_account_id,
+        )
     }
 
     #[access_control_any(roles(Role::DAO))]
@@ -1929,6 +1921,46 @@ impl Contract {
         if let Some(mut storage) = self.accounts_balances.get(storage_owner) {
             storage.available = storage.available.saturating_add(refund);
             self.accounts_balances.insert(storage_owner, &storage);
+        }
+    }
+
+    /// Finalises a proven and chain-checked `InitTransfer`.
+    fn finalise_init_transfer(
+        &mut self,
+        init_transfer: InitTransferMessage,
+        storage_deposit_actions: &Vec<StorageDepositAction>,
+        predecessor_account_id: AccountId,
+    ) -> PromiseOrValue<Nonce> {
+        let decimals = self
+            .token_decimals
+            .get(&init_transfer.token)
+            .near_expect(BridgeError::TokenDecimalsNotFound);
+
+        let destination_nonce =
+            self.get_next_destination_nonce(init_transfer.recipient.get_chain());
+        let transfer_message = TransferMessage {
+            origin_nonce: init_transfer.origin_nonce,
+            token: init_transfer.token,
+            amount: Self::denormalize_amount(init_transfer.amount.0, decimals).into(),
+            recipient: init_transfer.recipient,
+            fee: Self::denormalize_fee(&init_transfer.fee, decimals),
+            sender: init_transfer.sender,
+            msg: init_transfer.msg,
+            destination_nonce,
+            origin_transfer_id: None,
+        };
+
+        if let OmniAddress::Near(recipient) = transfer_message.recipient.clone() {
+            self.process_fin_transfer_to_near(
+                recipient,
+                &predecessor_account_id,
+                transfer_message,
+                storage_deposit_actions,
+            )
+            .into()
+        } else {
+            self.process_fin_transfer_to_other_chain(predecessor_account_id, transfer_message);
+            PromiseOrValue::Value(destination_nonce)
         }
     }
 

@@ -1,8 +1,12 @@
+use near_sdk::json_types::U128;
 use near_sdk::serde_json::json;
 use near_sdk::{near, AccountId};
 
 use crate::mpc_types::SignatureResponse;
-use crate::{BasicMetadata, MetadataPayload, OmniAddress, TransferMessage, TransferMessagePayload};
+use crate::{
+    BasicMetadata, MetadataPayload, OmniAddress, TransferId, TransferMessage,
+    TransferMessagePayload,
+};
 
 #[near(serializers=[json])]
 #[derive(Clone, Debug)]
@@ -44,6 +48,13 @@ pub enum OmniBridgeEvent {
     MigrateTokenEvent {
         old_token_id: AccountId,
         new_token_id: AccountId,
+    },
+    /// The secure prover proved a transfer finalised through a fast prover,
+    /// so its fast-prover limit is released.
+    FastTransferConfirmedEvent {
+        transfer_id: TransferId,
+        prover_account_id: AccountId,
+        usd: U128,
     },
 }
 
