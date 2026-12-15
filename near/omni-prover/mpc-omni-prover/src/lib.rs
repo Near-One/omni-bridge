@@ -8,14 +8,17 @@ use borsh::BorshDeserialize;
 use near_mpc_sdk::{
     foreign_chain::ForeignTxPayloadVersion,
     near_mpc_contract_interface::types::{
-        AptosExtractedValue, AptosFinality, EvmExtractedValue, EvmFinality, ExtractedValue,
-        ForeignChainRpcRequest, ForeignTxSignPayload, ForeignTxSignPayloadV1,
-        StarknetExtractedValue, StarknetFinality, VerifyForeignTransactionRequestArgs,
-        VerifyForeignTransactionResponse,
+        AptosExtractedValue, EvmExtractedValue, ExtractedValue, ForeignChainRpcRequest,
+        ForeignTxSignPayload, ForeignTxSignPayloadV1, StarknetExtractedValue,
+        VerifyForeignTransactionRequestArgs, VerifyForeignTransactionResponse,
     },
     sign::DomainId,
 };
-use near_sdk::{ext_contract, near, require, AccountId, Gas, NearToken, PanicOnDefault, Promise};
+use near_plugins::{access_control, access_control_any, AccessControlRole, AccessControllable};
+use near_sdk::serde::{Deserialize, Serialize};
+use near_sdk::{
+    env, ext_contract, near, require, AccountId, Gas, NearToken, PanicOnDefault, Promise,
+};
 use omni_types::{
     aptos::events::parse_aptos_proof,
     errors::ProverError,
@@ -42,8 +45,17 @@ pub trait MpcContract {
     fn verify_foreign_transaction(&mut self, request: VerifyForeignTransactionRequestArgs);
 }
 
+#[derive(AccessControlRole, Deserialize, Serialize, Copy, Clone)]
+#[serde(crate = "near_sdk::serde")]
+pub enum Role {
+    DAO,
+}
+
+/// Each instance verifies at one finality per chain. For several levels,
+/// deploy several instances.
 #[near(contract_state)]
 #[derive(PanicOnDefault)]
+#[access_control(role_type(Role))]
 pub struct MpcOmniProver {
     pub mpc_contract_id: AccountId,
     pub finalities: HashMap<ChainKind, MpcFinality>,
@@ -51,43 +63,35 @@ pub struct MpcOmniProver {
 
 #[near]
 impl MpcOmniProver {
+    /// The caller (the prover account itself) becomes the super admin and
+    /// gets the DAO role.
     #[init]
     #[private]
     #[must_use]
-    pub fn init(mpc_contract_id: AccountId) -> Self {
-        let mut finalities = HashMap::new();
-        finalities.insert(ChainKind::Abs, MpcFinality::Evm(EvmFinality::Latest));
-        finalities.insert(ChainKind::Avax, MpcFinality::Evm(EvmFinality::Finalized));
-        finalities.insert(ChainKind::Arb, MpcFinality::Evm(EvmFinality::Safe));
-        finalities.insert(ChainKind::Pol, MpcFinality::Evm(EvmFinality::Finalized));
-        finalities.insert(ChainKind::Base, MpcFinality::Evm(EvmFinality::Safe));
-        finalities.insert(ChainKind::Bnb, MpcFinality::Evm(EvmFinality::Finalized));
-        finalities.insert(
-            ChainKind::HyperEvm,
-            MpcFinality::Evm(EvmFinality::Finalized),
-        );
-        finalities.insert(
-            ChainKind::Strk,
-            MpcFinality::Starknet(StarknetFinality::AcceptedOnL2),
-        );
-        finalities.insert(
-            ChainKind::Aptos,
-            MpcFinality::Aptos(AptosFinality::Committed),
-        );
-
-        Self {
+    pub fn init(mpc_contract_id: AccountId, finalities: Vec<(ChainKind, MpcFinality)>) -> Self {
+        let mut contract = Self {
             mpc_contract_id,
-            finalities,
-        }
+            finalities: finalities.into_iter().collect(),
+        };
+
+        contract.acl_init_super_admin(env::predecessor_account_id());
+        contract.acl_grant_role(Role::DAO.into(), env::predecessor_account_id());
+        contract
     }
 
     pub fn get_finalities(&self) -> Vec<(&ChainKind, &MpcFinality)> {
         self.finalities.iter().collect()
     }
 
-    #[private]
+    #[access_control_any(roles(Role::DAO))]
     pub fn set_finality(&mut self, chain_kind: ChainKind, finality: MpcFinality) {
         self.finalities.insert(chain_kind, finality);
+    }
+
+    /// The chain is no longer supported by this instance.
+    #[access_control_any(roles(Role::DAO))]
+    pub fn remove_finality(&mut self, chain_kind: ChainKind) {
+        self.finalities.remove(&chain_kind);
     }
 
     #[allow(clippy::needless_pass_by_value)]
