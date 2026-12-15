@@ -128,9 +128,10 @@ fn fin_fast(
     contract.fin_transfer_fast_callback(&vec![], account(RELAYER), ChainKind::Eth, account(prover))
 }
 
-fn confirm(contract: &mut Contract, message: InitTransferMessage) {
-    set_env(RELAYER, NearToken::from_yoctonear(0), proven(message));
-    contract.confirm_fast_transfer_callback(ChainKind::Eth);
+/// The normal `fin_transfer` with a proof from the secure prover.
+fn confirm(contract: &mut Contract, message: InitTransferMessage) -> PromiseOrValue<Nonce> {
+    set_env(RELAYER, NearToken::from_near(1), proven(message));
+    contract.fin_transfer_callback(&vec![], account(RELAYER), ChainKind::Eth)
 }
 
 fn in_flight(contract: &Contract, prover: &str) -> u128 {
@@ -230,16 +231,21 @@ fn fin_transfer_fast_callback_rejects_another_transfer_with_an_unconfirmed_id() 
 }
 
 #[test]
-fn confirm_fast_transfer_callback_releases_the_limit_and_refunds_storage() {
+fn fin_transfer_callback_of_a_fast_transfer_releases_the_limit_and_refunds_storage() {
     let mut contract = contract();
     let available_before = relayer_available(&contract);
     let _ = fin_fast(&mut contract, "fast", 1, 60);
+    assert!(!contract.is_transfer_confirmed(id(1)));
 
-    confirm(&mut contract, message(1, 60));
+    assert!(matches!(
+        confirm(&mut contract, message(1, 60)),
+        PromiseOrValue::Value(0)
+    ));
 
     assert_eq!(in_flight(&contract, "fast"), 0);
     assert_eq!(contract.get_unconfirmed_transfer(id(1)), None);
     assert_eq!(relayer_available(&contract), available_before);
+    assert!(contract.is_transfer_confirmed(id(1)));
     assert_eq!(
         contract.get_fast_prover(ChainKind::Eth, token(), U128(100)),
         Some(account("fast"))
@@ -247,30 +253,76 @@ fn confirm_fast_transfer_callback_releases_the_limit_and_refunds_storage() {
 }
 
 #[test]
-#[should_panic(expected = "ERR_UNCONFIRMED_TRANSFER_MISMATCH")]
-fn confirm_fast_transfer_callback_with_another_message_panics() {
+fn fin_transfer_callback_of_an_unfinalised_fast_transfer_releases_and_finalises() {
     let mut contract = contract();
     let _ = fin_fast(&mut contract, "fast", 1, 60);
-    confirm(&mut contract, message(1, 59));
+    unfinalise(&mut contract, 1);
+
+    assert!(matches!(
+        confirm(&mut contract, message(1, 60)),
+        PromiseOrValue::Value(_)
+    ));
+
+    assert_eq!(in_flight(&contract, "fast"), 0);
+    assert!(contract.is_transfer_finalised(id(1)));
+    assert!(contract.is_transfer_confirmed(id(1)));
 }
 
 #[test]
-#[should_panic(expected = "ERR_UNCONFIRMED_TRANSFER_NOT_FOUND")]
-fn confirm_fast_transfer_callback_without_an_unconfirmed_transfer_panics() {
+#[should_panic(expected = "ERR_TRANSFER_ALREADY_FINALISED")]
+fn fin_transfer_callback_with_another_message_keeps_the_limit() {
     let mut contract = contract();
-    confirm(&mut contract, message(1, 60));
+    let _ = fin_fast(&mut contract, "fast", 1, 60);
+    // Panics as a repeated finalisation; the reverted receipt keeps the limit.
+    let _ = confirm(&mut contract, message(1, 59));
+}
+
+#[test]
+fn fin_transfer_callback_with_another_message_does_not_release() {
+    let mut contract = contract();
+    let _ = fin_fast(&mut contract, "fast", 1, 60);
+    set_env(RELAYER, NearToken::from_near(1), vec![]);
+
+    assert!(!contract.confirm_fast_transfer(&message(1, 59)));
+
+    assert_eq!(in_flight(&contract, "fast"), 60);
+    assert!(!contract.is_transfer_confirmed(id(1)));
+}
+
+#[test]
+#[should_panic(expected = "ERR_TRANSFER_ALREADY_FINALISED")]
+fn fin_transfer_callback_of_a_finalised_normal_transfer_panics() {
+    let mut contract = contract();
+    let _ = confirm(&mut contract, message(1, 60));
+    assert!(contract.is_transfer_confirmed(id(1)));
+    let _ = confirm(&mut contract, message(1, 60));
 }
 
 #[test]
 #[should_panic(expected = "ERR_UNKNOWN_FACTORY")]
-fn confirm_fast_transfer_callback_from_another_emitter_panics() {
+fn fin_transfer_callback_from_another_emitter_panics() {
     let mut contract = contract();
     let _ = fin_fast(&mut contract, "fast", 1, 60);
     let mut forged = message(1, 60);
     forged.emitter_address = OmniAddress::Eth(
         EvmAddress::from_str("0x0000000000000000000000000000000000000002").unwrap(),
     );
-    confirm(&mut contract, forged);
+    let _ = confirm(&mut contract, forged);
+}
+
+#[test]
+#[should_panic(expected = "ERR_TRANSFER_ALREADY_FINALISED")]
+fn fin_transfer_fast_callback_of_a_finalised_transfer_does_not_release() {
+    let mut contract = contract();
+    let _ = fin_fast(&mut contract, "fast", 1, 60);
+    // A fast retry is counted once and then fails as a repeat; it never confirms.
+    let _ = fin_fast(&mut contract, "fast", 1, 60);
+}
+
+#[test]
+fn is_transfer_confirmed_is_false_for_an_unknown_transfer() {
+    let contract = contract();
+    assert!(!contract.is_transfer_confirmed(id(1)));
 }
 
 #[test]

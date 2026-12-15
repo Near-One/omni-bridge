@@ -10,11 +10,10 @@
 use near_plugins::{access_control_any, pause, AccessControllable, Pausable};
 use near_sdk::collections::{LookupMap, UnorderedMap};
 use near_sdk::json_types::U128;
-use near_sdk::{
-    env, near, require, AccountId, CryptoHash, Gas, NearToken, Promise, PromiseOrValue,
-};
+use near_sdk::{env, near, require, AccountId, CryptoHash, NearToken, Promise, PromiseOrValue};
 use omni_types::errors::BridgeError;
 use omni_types::locker_args::{FinTransferArgs, StorageDepositAction};
+use omni_types::near_events::OmniBridgeEvent;
 use omni_types::prover_result::{InitTransferMessage, ProofMessage, ProverResult};
 use omni_types::{ChainKind, Nonce, OmniAddress, TransferId};
 use omni_utils::macros::trusted_relayer;
@@ -25,7 +24,6 @@ use crate::{
     NO_DEPOSIT, VERIFY_PROOF_GAS,
 };
 
-const CONFIRM_FAST_TRANSFER_CALLBACK_GAS: Gas = Gas::from_tgas(10);
 const DEFAULT_UNCONFIRMED_TRANSFERS_LIMIT: u64 = 100;
 
 /// Prices: USD per smallest unit of the token on its own chain × 10^30.
@@ -129,8 +127,8 @@ impl Contract {
         )
     }
 
-    /// Uses the fast prover's limits, then finalises the transfer as
-    /// `fin_transfer_callback` does. Any failure reverts both.
+    /// Uses the fast prover's limits, then finalises the transfer. Any
+    /// failure reverts both.
     #[private]
     #[payable]
     pub fn fin_transfer_fast_callback(
@@ -144,6 +142,10 @@ impl Contract {
             env::panic_str(BridgeError::InvalidProofMessage.to_string().as_str())
         };
 
+        transfer
+            .validate_chain(chain_kind, self.factories.get(&chain_kind).as_ref())
+            .unwrap_or_else(|err| env::panic_str(err.to_string().as_str()));
+
         let storage_cost = self.use_fast_limit(
             chain_kind,
             prover_account_id,
@@ -151,10 +153,11 @@ impl Contract {
             &predecessor_account_id,
         );
 
-        let result = self.fin_transfer_callback(
+        // Not `fin_transfer_callback`: a fast proof must not confirm a transfer.
+        let result = self.finalise_init_transfer(
+            transfer,
             storage_deposit_actions,
             predecessor_account_id.clone(),
-            chain_kind,
         );
 
         if !storage_cost.is_zero() {
@@ -162,45 +165,6 @@ impl Contract {
         }
 
         result
-    }
-
-    /// Verifies an unconfirmed transfer with the secure prover of
-    /// `chain_kind` and releases its limit.
-    #[trusted_relayer]
-    pub fn confirm_fast_transfer(
-        &mut self,
-        #[serializer(borsh)] chain_kind: ChainKind,
-        #[serializer(borsh)] prover_args: Vec<u8>,
-    ) -> Promise {
-        self.verify_proof(chain_kind, prover_args).then(
-            Self::ext(env::current_account_id())
-                .with_static_gas(CONFIRM_FAST_TRANSFER_CALLBACK_GAS)
-                .confirm_fast_transfer_callback(chain_kind),
-        )
-    }
-
-    #[private]
-    pub fn confirm_fast_transfer_callback(&mut self, #[serializer(borsh)] chain_kind: ChainKind) {
-        let Ok(ProverResult::InitTransfer(transfer)) = Self::decode_prover_result(0) else {
-            env::panic_str(BridgeError::InvalidProofMessage.to_string().as_str())
-        };
-        transfer
-            .validate_chain(chain_kind, self.factories.get(&chain_kind).as_ref())
-            .unwrap_or_else(|err| env::panic_str(err.to_string().as_str()));
-
-        let transfer_id = transfer_id_of(&transfer);
-        let unconfirmed = self
-            .fast_provers
-            .unconfirmed_transfers
-            .get(&transfer_id)
-            .near_expect(BridgeError::UnconfirmedTransferNotFound);
-        require!(
-            unconfirmed.chain_kind == chain_kind
-                && unconfirmed.message_hash == message_hash(&transfer),
-            BridgeError::UnconfirmedTransferMismatch.as_ref()
-        );
-
-        self.release_unconfirmed_transfer(&transfer_id, &unconfirmed);
     }
 
     /// Releases the limits without a proof, e.g. after a reorg. Unknown ids
@@ -309,6 +273,17 @@ impl Contract {
         self.fast_provers.unconfirmed_transfers.get(&transfer_id)
     }
 
+    /// Finalised, and confirmed by the secure prover if it went through a
+    /// fast prover. The relayer is done with such a transfer.
+    pub fn is_transfer_confirmed(&self, transfer_id: TransferId) -> bool {
+        self.is_transfer_finalised(transfer_id)
+            && self
+                .fast_provers
+                .unconfirmed_transfers
+                .get(&transfer_id)
+                .is_none()
+    }
+
     pub fn get_unconfirmed_transfers_count(&self) -> u64 {
         self.fast_provers.unconfirmed_transfers.len()
     }
@@ -360,6 +335,30 @@ impl Contract {
 }
 
 impl Contract {
+    /// Called with a transfer proven by the secure prover. Releases its limit
+    /// if it was finalised through a fast prover. A different message with the
+    /// same id (a reorg) releases nothing. Returns whether it released.
+    pub(crate) fn confirm_fast_transfer(&mut self, transfer: &InitTransferMessage) -> bool {
+        let transfer_id = transfer_id_of(transfer);
+        let Some(unconfirmed) = self.fast_provers.unconfirmed_transfers.get(&transfer_id) else {
+            return false;
+        };
+        if unconfirmed.message_hash != message_hash(transfer) {
+            return false;
+        }
+
+        self.release_unconfirmed_transfer(&transfer_id, &unconfirmed);
+        env::log_str(
+            &OmniBridgeEvent::FastTransferConfirmedEvent {
+                transfer_id,
+                prover_account_id: unconfirmed.prover_account_id,
+                usd: unconfirmed.usd,
+            }
+            .to_log_string(),
+        );
+        true
+    }
+
     /// Uses the limits of the fast prover for `transfer` and records it as
     /// unconfirmed. Returns the storage cost of the new entry.
     fn use_fast_limit(
@@ -485,7 +484,7 @@ impl Contract {
     }
 }
 
-fn transfer_id_of(transfer: &InitTransferMessage) -> TransferId {
+pub(crate) fn transfer_id_of(transfer: &InitTransferMessage) -> TransferId {
     TransferId {
         origin_chain: transfer.sender.get_chain(),
         origin_nonce: transfer.origin_nonce,
