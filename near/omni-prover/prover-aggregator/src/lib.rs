@@ -1,8 +1,11 @@
-//! Prover aggregator: the bridge's prover for a chain. Routes a proof to one of
-//! `provers`. All but the last are limited by the USD value of the transfers
-//! they verified that the last (secure) prover has not confirmed yet. The
-//! limits are nested: a transfer through a prover also uses the limits of all
-//! the provers after it.
+//! Prover aggregator: the bridge's prover for any number of chains. Routes a
+//! proof to one of the provers of the proven event's chain. All but the last
+//! prover of a chain are limited by the USD value of the transfers they
+//! verified that the last (secure) prover has not confirmed yet. The limits are
+//! nested: a transfer through a prover also uses the limits of all the provers
+//! after it in its chain.
+
+use std::collections::BTreeMap;
 
 use borsh::BorshDeserialize;
 use near_plugins::{access_control, access_control_any, AccessControlRole, AccessControllable};
@@ -15,8 +18,8 @@ use near_sdk::{
     Promise, PromiseError,
 };
 use omni_types::prover_args::AggregatorVerifyProofArgs;
-use omni_types::prover_result::{InitTransferMessage, ProverResult};
-use omni_types::{OmniAddress, TransferId};
+use omni_types::prover_result::{InitTransferMessage, ProofMessage, ProverResult};
+use omni_types::{ChainKind, OmniAddress, TransferId};
 
 /// Minimum for the prover: the MPC prover itself attaches 15 + 7 Tgas.
 /// The prover also gets all the gas left after this call.
@@ -56,8 +59,8 @@ pub trait Prover {
 pub struct ProverConfig {
     pub account_id: AccountId,
     /// Max USD of unconfirmed transfers through this prover and all the
-    /// provers before it, this transfer included. `None` only for the last
-    /// prover.
+    /// provers before it in its chain, this transfer included. `None` only for
+    /// the last prover.
     pub usd_limit: Option<U128>,
 }
 
@@ -65,6 +68,7 @@ pub struct ProverConfig {
 #[near(serializers = [borsh, json])]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingTransfer {
+    pub chain_kind: ChainKind,
     pub prover_account_id: AccountId,
     pub usd: U128,
     /// So a different transfer with the same id (after a reorg) cannot
@@ -77,25 +81,24 @@ pub struct PendingTransfer {
 #[access_control(role_type(Role))]
 pub struct ProverAggregator {
     pub bridge_account_id: AccountId,
-    /// Fastest first.
-    pub provers: Vec<ProverConfig>,
+    /// For each chain, fastest first.
+    pub provers: BTreeMap<ChainKind, Vec<ProverConfig>>,
     pub token_prices: LookupMap<OmniAddress, u128>,
-    /// USD of the pending transfers verified by each prover itself.
-    pub in_flight_usd: LookupMap<AccountId, u128>,
+    /// USD of the pending transfers verified by each prover itself, per chain.
+    pub in_flight_usd: LookupMap<(ChainKind, AccountId), u128>,
     pub pending_transfers: LookupMap<TransferId, PendingTransfer>,
 }
 
 #[near]
 impl ProverAggregator {
-    /// The caller becomes the super admin and gets the DAO role.
+    /// The caller becomes the super admin and gets the DAO role. Chains are
+    /// added with `set_chain_provers`.
     #[init]
     #[must_use]
-    pub fn init(bridge_account_id: AccountId, provers: Vec<ProverConfig>) -> Self {
-        assert_valid_provers(&provers);
-
+    pub fn init(bridge_account_id: AccountId) -> Self {
         let mut contract = Self {
             bridge_account_id,
-            provers,
+            provers: BTreeMap::new(),
             token_prices: LookupMap::new(StorageKey::TokenPrices),
             in_flight_usd: LookupMap::new(StorageKey::InFlightUsd),
             pending_transfers: LookupMap::new(StorageKey::PendingTransfers),
@@ -106,6 +109,7 @@ impl ProverAggregator {
         contract
     }
 
+    /// The prover's chain is checked in the callback, against the result.
     #[allow(clippy::needless_pass_by_value)]
     pub fn verify_proof(&self, #[serializer(borsh)] input: Vec<u8>) -> Promise {
         require!(
@@ -116,7 +120,10 @@ impl ProverAggregator {
         let args = AggregatorVerifyProofArgs::try_from_slice(&input)
             .unwrap_or_else(|_| env::panic_str("ERR_PARSE_ARGS"));
         require!(
-            self.prover_index(&args.prover_account_id).is_some(),
+            self.provers
+                .values()
+                .flatten()
+                .any(|prover| prover.account_id == args.prover_account_id),
             "ERR_UNKNOWN_PROVER"
         );
 
@@ -144,10 +151,16 @@ impl ProverAggregator {
     ) -> Result<ProverResult, String> {
         let result = call_result.map_err(|_| "ERR_INNER_PROVER_FAILED".to_owned())?;
 
-        let index = self
-            .prover_index(&prover_account_id)
-            .ok_or("ERR_UNKNOWN_PROVER")?;
-        if index == self.provers.len() - 1 {
+        let chain_kind = emitter_chain(&result);
+        let provers = self
+            .provers
+            .get(&chain_kind)
+            .ok_or("ERR_CHAIN_NOT_SUPPORTED")?;
+        let index = provers
+            .iter()
+            .position(|prover| prover.account_id == prover_account_id)
+            .ok_or("ERR_PROVER_NOT_FOR_CHAIN")?;
+        if index == provers.len() - 1 {
             return Ok(result);
         }
 
@@ -169,17 +182,19 @@ impl ProverAggregator {
         let usd = self
             .usd_value(&transfer.token, transfer.amount.0)
             .ok_or("ERR_TOKEN_HAS_NO_PRICE")?;
-        if !self.fits(index, usd) {
+        if !self.fits(chain_kind, index, usd) {
             return Err("ERR_USD_LIMIT_EXCEEDED".to_owned());
         }
 
-        let in_flight = self.in_flight_usd(&prover_account_id);
+        let key = (chain_kind, prover_account_id);
+        let in_flight = self.in_flight_usd.get(&key).unwrap_or(0);
         self.in_flight_usd
-            .insert(&prover_account_id, &in_flight.saturating_add(usd));
+            .insert(&key, &in_flight.saturating_add(usd));
         self.pending_transfers.insert(
             &transfer_id,
             &PendingTransfer {
-                prover_account_id,
+                chain_kind,
+                prover_account_id: key.1,
                 usd: U128(usd),
                 message_hash,
             },
@@ -188,23 +203,29 @@ impl ProverAggregator {
         Ok(result)
     }
 
-    /// Verifies a pending transfer with the last prover and releases its limit.
+    /// Verifies a pending transfer with the last prover of `chain_kind` and
+    /// releases its limit.
     #[access_control_any(roles(Role::TrustedRelayer))]
-    pub fn confirm_transfer(&mut self, #[serializer(borsh)] input: Vec<u8>) -> Promise {
+    pub fn confirm_transfer(
+        &mut self,
+        #[serializer(borsh)] chain_kind: ChainKind,
+        #[serializer(borsh)] prover_args: Vec<u8>,
+    ) -> Promise {
         let last_prover = self
             .provers
-            .last()
-            .unwrap_or_else(|| env::panic_str("ERR_NO_PROVERS"));
+            .get(&chain_kind)
+            .and_then(|provers| provers.last())
+            .unwrap_or_else(|| env::panic_str("ERR_CHAIN_NOT_SUPPORTED"));
 
         ext_prover::ext(last_prover.account_id.clone())
             .with_static_gas(VERIFY_PROOF_GAS)
             .with_unused_gas_weight(1)
-            .verify_proof(input)
+            .verify_proof(prover_args)
             .then(
                 Self::ext(env::current_account_id())
                     .with_static_gas(VERIFY_PROOF_CALLBACK_GAS)
                     .with_unused_gas_weight(0)
-                    .confirm_transfer_callback(),
+                    .confirm_transfer_callback(chain_kind),
             )
     }
 
@@ -212,11 +233,16 @@ impl ProverAggregator {
     #[handle_result]
     pub fn confirm_transfer_callback(
         &mut self,
+        #[serializer(borsh)] chain_kind: ChainKind,
         #[callback_result]
         #[serializer(borsh)]
         call_result: Result<ProverResult, PromiseError>,
     ) -> Result<(), String> {
         let result = call_result.map_err(|_| "ERR_INNER_PROVER_FAILED".to_owned())?;
+        // A prover may serve several chains, with a weaker finality for some.
+        if emitter_chain(&result) != chain_kind {
+            return Err("ERR_CHAIN_MISMATCH".to_owned());
+        }
         let ProverResult::InitTransfer(transfer) = &result else {
             return Err("ERR_NOT_INIT_TRANSFER".to_owned());
         };
@@ -226,7 +252,7 @@ impl ProverAggregator {
             .pending_transfers
             .get(&transfer_id)
             .ok_or("ERR_TRANSFER_NOT_PENDING")?;
-        if pending.message_hash != message_hash(transfer) {
+        if pending.chain_kind != chain_kind || pending.message_hash != message_hash(transfer) {
             return Err("ERR_TRANSFER_MISMATCH".to_owned());
         }
 
@@ -245,18 +271,23 @@ impl ProverAggregator {
         }
     }
 
-    /// For the relayer: the first prover whose limits the transfer fits now,
-    /// otherwise the last one.
+    /// For the relayer: the first prover of the token's chain whose limits the
+    /// transfer fits now, otherwise the last one.
     #[allow(clippy::needless_pass_by_value)]
     pub fn get_prover(&self, token: OmniAddress, amount: U128) -> AccountId {
+        let chain_kind = token.get_chain();
+        let provers = self
+            .provers
+            .get(&chain_kind)
+            .unwrap_or_else(|| env::panic_str("ERR_CHAIN_NOT_SUPPORTED"));
         let usd = self.usd_value(&token, amount.0);
-        let last = self.provers.len() - 1;
+        let last = provers.len() - 1;
 
         let index = (0..last)
-            .find(|&index| usd.is_some_and(|usd| self.fits(index, usd)))
+            .find(|&index| usd.is_some_and(|usd| self.fits(chain_kind, index, usd)))
             .unwrap_or(last);
 
-        self.provers[index].account_id.clone()
+        provers[index].account_id.clone()
     }
 
     /// `None` removes the price.
@@ -271,9 +302,14 @@ impl ProverAggregator {
     }
 
     #[access_control_any(roles(Role::DAO))]
-    pub fn set_provers(&mut self, provers: Vec<ProverConfig>) {
+    pub fn set_chain_provers(&mut self, chain_kind: ChainKind, provers: Vec<ProverConfig>) {
         assert_valid_provers(&provers);
-        self.provers = provers;
+        self.provers.insert(chain_kind, provers);
+    }
+
+    #[access_control_any(roles(Role::DAO))]
+    pub fn remove_chain_provers(&mut self, chain_kind: ChainKind) {
+        self.provers.remove(&chain_kind);
     }
 
     #[access_control_any(roles(Role::DAO))]
@@ -285,8 +321,15 @@ impl ProverAggregator {
         self.bridge_account_id.clone()
     }
 
-    pub fn get_provers(&self) -> Vec<ProverConfig> {
-        self.provers.clone()
+    pub fn get_chain_provers(&self, chain_kind: ChainKind) -> Option<Vec<ProverConfig>> {
+        self.provers.get(&chain_kind).cloned()
+    }
+
+    pub fn get_all_provers(&self) -> Vec<(ChainKind, Vec<ProverConfig>)> {
+        self.provers
+            .iter()
+            .map(|(chain_kind, provers)| (*chain_kind, provers.clone()))
+            .collect()
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -294,11 +337,14 @@ impl ProverAggregator {
         self.token_prices.get(&token).map(U128)
     }
 
-    /// USD of the pending transfers verified by this prover itself, without
-    /// the provers before it.
-    #[allow(clippy::needless_pass_by_value)]
-    pub fn get_in_flight_usd(&self, prover_account_id: AccountId) -> U128 {
-        U128(self.in_flight_usd(&prover_account_id))
+    /// USD of the pending transfers verified by this prover itself for this
+    /// chain, without the provers before it.
+    pub fn get_in_flight_usd(&self, chain_kind: ChainKind, prover_account_id: AccountId) -> U128 {
+        U128(
+            self.in_flight_usd
+                .get(&(chain_kind, prover_account_id))
+                .unwrap_or(0),
+        )
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -314,25 +360,22 @@ impl ProverAggregator {
             .map(|price| usd_value(amount, price))
     }
 
-    fn prover_index(&self, account_id: &AccountId) -> Option<usize> {
-        self.provers
-            .iter()
-            .position(|prover| &prover.account_id == account_id)
-    }
-
-    fn in_flight_usd(&self, account_id: &AccountId) -> u128 {
-        self.in_flight_usd.get(account_id).unwrap_or(0)
-    }
-
-    /// Whether `usd` more through the prover at `index` keeps every limited
-    /// prover from `index` on within its limit.
-    fn fits(&self, index: usize, usd: u128) -> bool {
-        let limited = &self.provers[..self.provers.len() - 1];
+    /// Whether `usd` more through the prover at `index` of `chain_kind` keeps
+    /// every limited prover of the chain from `index` on within its limit.
+    fn fits(&self, chain_kind: ChainKind, index: usize, usd: u128) -> bool {
+        let Some(provers) = self.provers.get(&chain_kind) else {
+            return false;
+        };
+        let limited = &provers[..provers.len() - 1];
 
         // Unconfirmed USD through the provers up to `current`.
         let mut in_flight: u128 = 0;
         for (current, prover) in limited.iter().enumerate() {
-            in_flight = in_flight.saturating_add(self.in_flight_usd(&prover.account_id));
+            let own = self
+                .in_flight_usd
+                .get(&(chain_kind, prover.account_id.clone()))
+                .unwrap_or(0);
+            in_flight = in_flight.saturating_add(own);
             let limit = prover.usd_limit.map_or(u128::MAX, |limit| limit.0);
             if current >= index && in_flight.saturating_add(usd) > limit {
                 return false;
@@ -342,17 +385,31 @@ impl ProverAggregator {
     }
 
     fn release(&mut self, transfer_id: &TransferId, pending: &PendingTransfer) {
+        let key = (pending.chain_kind, pending.prover_account_id.clone());
         let in_flight = self
-            .in_flight_usd(&pending.prover_account_id)
+            .in_flight_usd
+            .get(&key)
+            .unwrap_or(0)
             .saturating_sub(pending.usd.0);
         if in_flight == 0 {
-            self.in_flight_usd.remove(&pending.prover_account_id);
+            self.in_flight_usd.remove(&key);
         } else {
-            self.in_flight_usd
-                .insert(&pending.prover_account_id, &in_flight);
+            self.in_flight_usd.insert(&key, &in_flight);
         }
         self.pending_transfers.remove(transfer_id);
     }
+}
+
+/// The chain of the proven event. The bridge checks it against the chain it
+/// called the prover for.
+fn emitter_chain(result: &ProverResult) -> ChainKind {
+    match result {
+        ProverResult::InitTransfer(message) => message.emitter_address(),
+        ProverResult::FinTransfer(message) => message.emitter_address(),
+        ProverResult::DeployToken(message) => message.emitter_address(),
+        ProverResult::LogMetadata(message) => message.emitter_address(),
+    }
+    .get_chain()
 }
 
 fn transfer_id(transfer: &InitTransferMessage) -> TransferId {
@@ -416,7 +473,7 @@ mod tests {
     use near_sdk::{testing_env, AccountId};
     use omni_types::prover_args::AggregatorVerifyProofArgs;
     use omni_types::prover_result::{InitTransferMessage, ProverResult};
-    use omni_types::{Fee, OmniAddress, TransferId};
+    use omni_types::{ChainKind, Fee, OmniAddress, TransferId};
 
     use super::{assert_valid_provers, transfer_id, usd_value, ProverAggregator, ProverConfig};
 
@@ -434,51 +491,77 @@ mod tests {
         }
     }
 
-    fn token() -> OmniAddress {
-        "eth:0x0000000000000000000000000000000000000001"
+    fn address(chain: &str, last_digit: u8) -> OmniAddress {
+        format!("{chain}:0x000000000000000000000000000000000000000{last_digit}")
             .parse()
             .unwrap()
     }
 
-    /// Provers `fast`, `safe`, `secure` with limits 100 and 200. The test
-    /// account is the DAO.
+    fn token(chain: &str) -> OmniAddress {
+        address(chain, 1)
+    }
+
+    /// Eth: provers `fast`, `safe`, `secure` with limits 100 and 200.
+    /// Base: provers `fast`, `secure` with limit 50.
+    /// The test account is the DAO.
     fn aggregator() -> ProverAggregator {
         testing_env!(VMContextBuilder::new().build());
-        let mut aggregator = ProverAggregator::init(
-            account("bridge"),
+        let mut aggregator = ProverAggregator::init(account("bridge"));
+        aggregator.set_chain_provers(
+            ChainKind::Eth,
             vec![
                 prover("fast", Some(100)),
                 prover("safe", Some(200)),
                 prover("secure", None),
             ],
         );
-        aggregator.token_prices.insert(&token(), &PRICE_ONE_TO_ONE);
+        aggregator.set_chain_provers(
+            ChainKind::Base,
+            vec![prover("fast", Some(50)), prover("secure", None)],
+        );
+        aggregator
+            .token_prices
+            .insert(&token("eth"), &PRICE_ONE_TO_ONE);
+        aggregator
+            .token_prices
+            .insert(&token("base"), &PRICE_ONE_TO_ONE);
         aggregator
     }
 
-    fn message(origin_nonce: u64, amount: u128) -> InitTransferMessage {
+    fn message_on(chain: &str, origin_nonce: u64, amount: u128) -> InitTransferMessage {
         InitTransferMessage {
             origin_nonce,
-            token: token(),
+            token: token(chain),
             amount: U128(amount),
             recipient: "near:alice.near".parse().unwrap(),
             fee: Fee::default(),
-            sender: "eth:0x0000000000000000000000000000000000000003"
-                .parse()
-                .unwrap(),
+            sender: address(chain, 3),
             msg: String::new(),
-            emitter_address: "eth:0x0000000000000000000000000000000000000004"
-                .parse()
-                .unwrap(),
+            emitter_address: address(chain, 4),
         }
     }
 
+    fn result_on(chain: &str, origin_nonce: u64, amount: u128) -> ProverResult {
+        ProverResult::InitTransfer(message_on(chain, origin_nonce, amount))
+    }
+
     fn result(origin_nonce: u64, amount: u128) -> ProverResult {
-        ProverResult::InitTransfer(message(origin_nonce, amount))
+        result_on("eth", origin_nonce, amount)
     }
 
     fn id(origin_nonce: u64) -> TransferId {
-        transfer_id(&message(origin_nonce, 0))
+        transfer_id(&message_on("eth", origin_nonce, 0))
+    }
+
+    fn verify_on(
+        aggregator: &mut ProverAggregator,
+        chain: &str,
+        prover: &str,
+        origin_nonce: u64,
+        amount: u128,
+    ) -> Result<ProverResult, String> {
+        aggregator
+            .verify_proof_callback(account(prover), Ok(result_on(chain, origin_nonce, amount)))
     }
 
     fn verify(
@@ -487,11 +570,11 @@ mod tests {
         origin_nonce: u64,
         amount: u128,
     ) -> Result<ProverResult, String> {
-        aggregator.verify_proof_callback(account(prover), Ok(result(origin_nonce, amount)))
+        verify_on(aggregator, "eth", prover, origin_nonce, amount)
     }
 
-    fn in_flight(aggregator: &ProverAggregator, prover: &str) -> u128 {
-        aggregator.get_in_flight_usd(account(prover)).0
+    fn in_flight(aggregator: &ProverAggregator, chain_kind: ChainKind, prover: &str) -> u128 {
+        aggregator.get_in_flight_usd(chain_kind, account(prover)).0
     }
 
     #[test]
@@ -509,14 +592,28 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "ERR_UNKNOWN_PROVER")]
+    fn verify_proof_with_a_prover_of_no_chain_panics() {
+        let aggregator = aggregator();
+        testing_env!(VMContextBuilder::new()
+            .predecessor_account_id(account("bridge"))
+            .build());
+        let args = AggregatorVerifyProofArgs {
+            prover_account_id: account("stranger"),
+            prover_args: vec![],
+        };
+        let _ = aggregator.verify_proof(borsh::to_vec(&args).unwrap());
+    }
+
+    #[test]
     fn callback_counts_a_transfer_only_once() {
         let mut aggregator = aggregator();
         assert!(verify(&mut aggregator, "fast", 1, 60).is_ok());
         // A retry passes and does not use the limit again, even via another prover.
         assert!(verify(&mut aggregator, "fast", 1, 60).is_ok());
         assert!(verify(&mut aggregator, "safe", 1, 60).is_ok());
-        assert_eq!(in_flight(&aggregator, "fast"), 60);
-        assert_eq!(in_flight(&aggregator, "safe"), 0);
+        assert_eq!(in_flight(&aggregator, ChainKind::Eth, "fast"), 60);
+        assert_eq!(in_flight(&aggregator, ChainKind::Eth, "safe"), 0);
     }
 
     #[test]
@@ -562,9 +659,42 @@ mod tests {
     }
 
     #[test]
+    fn limits_are_per_chain() {
+        let mut aggregator = aggregator();
+        // `fast` serves both chains: Eth use does not count for Base.
+        assert!(verify(&mut aggregator, "fast", 1, 100).is_ok());
+        assert!(verify_on(&mut aggregator, "base", "fast", 1, 50).is_ok());
+        assert_eq!(in_flight(&aggregator, ChainKind::Eth, "fast"), 100);
+        assert_eq!(in_flight(&aggregator, ChainKind::Base, "fast"), 50);
+        assert_eq!(
+            verify_on(&mut aggregator, "base", "fast", 2, 1).unwrap_err(),
+            "ERR_USD_LIMIT_EXCEEDED"
+        );
+    }
+
+    #[test]
+    fn callback_with_a_prover_of_another_chain_fails() {
+        let mut aggregator = aggregator();
+        // `safe` is an Eth prover only.
+        assert_eq!(
+            verify_on(&mut aggregator, "base", "safe", 1, 1).unwrap_err(),
+            "ERR_PROVER_NOT_FOR_CHAIN"
+        );
+    }
+
+    #[test]
+    fn callback_for_a_chain_without_provers_fails() {
+        let mut aggregator = aggregator();
+        assert_eq!(
+            verify_on(&mut aggregator, "arb", "fast", 1, 1).unwrap_err(),
+            "ERR_CHAIN_NOT_SUPPORTED"
+        );
+    }
+
+    #[test]
     fn the_last_prover_is_not_limited_and_counts_nothing() {
         let mut aggregator = aggregator();
-        aggregator.token_prices.remove(&token());
+        aggregator.token_prices.remove(&token("eth"));
         assert!(verify(&mut aggregator, "secure", 1, u128::MAX).is_ok());
         assert_eq!(aggregator.get_pending_transfer(id(1)), None);
     }
@@ -572,19 +702,10 @@ mod tests {
     #[test]
     fn callback_needs_a_token_price_for_a_limited_prover() {
         let mut aggregator = aggregator();
-        aggregator.token_prices.remove(&token());
+        aggregator.token_prices.remove(&token("eth"));
         assert_eq!(
             verify(&mut aggregator, "fast", 1, 1).unwrap_err(),
             "ERR_TOKEN_HAS_NO_PRICE"
-        );
-    }
-
-    #[test]
-    fn callback_for_an_unknown_prover_fails() {
-        let mut aggregator = aggregator();
-        assert_eq!(
-            verify(&mut aggregator, "removed", 1, 1).unwrap_err(),
-            "ERR_UNKNOWN_PROVER"
         );
     }
 
@@ -595,11 +716,23 @@ mod tests {
         assert!(verify(&mut aggregator, "fast", 2, 40).is_ok());
 
         assert!(aggregator
-            .confirm_transfer_callback(Ok(result(1, 60)))
+            .confirm_transfer_callback(ChainKind::Eth, Ok(result(1, 60)))
             .is_ok());
-        assert_eq!(in_flight(&aggregator, "fast"), 40);
+        assert_eq!(in_flight(&aggregator, ChainKind::Eth, "fast"), 40);
         assert_eq!(aggregator.get_pending_transfer(id(1)), None);
         assert!(verify(&mut aggregator, "fast", 3, 60).is_ok());
+    }
+
+    #[test]
+    fn confirm_fails_for_a_result_of_another_chain() {
+        let mut aggregator = aggregator();
+        assert!(verify_on(&mut aggregator, "base", "fast", 1, 10).is_ok());
+        assert_eq!(
+            aggregator
+                .confirm_transfer_callback(ChainKind::Eth, Ok(result_on("base", 1, 10)))
+                .unwrap_err(),
+            "ERR_CHAIN_MISMATCH"
+        );
     }
 
     #[test]
@@ -608,11 +741,11 @@ mod tests {
         assert!(verify(&mut aggregator, "fast", 1, 60).is_ok());
         assert_eq!(
             aggregator
-                .confirm_transfer_callback(Ok(result(1, 1)))
+                .confirm_transfer_callback(ChainKind::Eth, Ok(result(1, 1)))
                 .unwrap_err(),
             "ERR_TRANSFER_MISMATCH"
         );
-        assert_eq!(in_flight(&aggregator, "fast"), 60);
+        assert_eq!(in_flight(&aggregator, ChainKind::Eth, "fast"), 60);
     }
 
     #[test]
@@ -620,7 +753,7 @@ mod tests {
         let mut aggregator = aggregator();
         assert_eq!(
             aggregator
-                .confirm_transfer_callback(Ok(result(1, 60)))
+                .confirm_transfer_callback(ChainKind::Eth, Ok(result(1, 60)))
                 .unwrap_err(),
             "ERR_TRANSFER_NOT_PENDING"
         );
@@ -630,7 +763,7 @@ mod tests {
     #[should_panic(expected = "Insufficient permissions")]
     fn confirm_transfer_needs_the_trusted_relayer_role() {
         let mut aggregator = aggregator();
-        let _ = aggregator.confirm_transfer(vec![]);
+        let _ = aggregator.confirm_transfer(ChainKind::Eth, vec![]);
     }
 
     #[test]
@@ -642,8 +775,8 @@ mod tests {
         // The test account is the DAO. Unknown ids are skipped.
         aggregator.release_transfers(vec![id(1), id(2), id(3)]);
 
-        assert_eq!(in_flight(&aggregator, "fast"), 0);
-        assert_eq!(in_flight(&aggregator, "safe"), 0);
+        assert_eq!(in_flight(&aggregator, ChainKind::Eth, "fast"), 0);
+        assert_eq!(in_flight(&aggregator, ChainKind::Eth, "safe"), 0);
         assert_eq!(aggregator.get_pending_transfer(id(1)), None);
     }
 
@@ -660,37 +793,82 @@ mod tests {
     #[test]
     fn get_prover_picks_the_first_prover_whose_limits_fit() {
         let mut aggregator = aggregator();
-        assert_eq!(aggregator.get_prover(token(), U128(100)), account("fast"));
+        let eth = token("eth");
+        assert_eq!(
+            aggregator.get_prover(eth.clone(), U128(100)),
+            account("fast")
+        );
 
         assert!(verify(&mut aggregator, "fast", 1, 80).is_ok());
-        assert_eq!(aggregator.get_prover(token(), U128(20)), account("fast"));
-        assert_eq!(aggregator.get_prover(token(), U128(21)), account("safe"));
-        assert_eq!(aggregator.get_prover(token(), U128(120)), account("safe"));
-        assert_eq!(aggregator.get_prover(token(), U128(121)), account("secure"));
+        assert_eq!(
+            aggregator.get_prover(eth.clone(), U128(20)),
+            account("fast")
+        );
+        assert_eq!(
+            aggregator.get_prover(eth.clone(), U128(21)),
+            account("safe")
+        );
+        assert_eq!(
+            aggregator.get_prover(eth.clone(), U128(120)),
+            account("safe")
+        );
+        assert_eq!(aggregator.get_prover(eth, U128(121)), account("secure"));
     }
 
     #[test]
-    fn get_prover_gives_the_last_prover_to_a_token_without_price() {
+    fn get_prover_uses_the_token_chain() {
         let aggregator = aggregator();
-        let other_token: OmniAddress = "eth:0x0000000000000000000000000000000000000002"
-            .parse()
-            .unwrap();
         assert_eq!(
-            aggregator.get_prover(other_token, U128(1)),
+            aggregator.get_prover(token("base"), U128(50)),
+            account("fast")
+        );
+        assert_eq!(
+            aggregator.get_prover(token("base"), U128(51)),
             account("secure")
         );
     }
 
     #[test]
+    fn get_prover_gives_the_last_prover_to_a_token_without_price() {
+        let aggregator = aggregator();
+        assert_eq!(
+            aggregator.get_prover(address("eth", 2), U128(1)),
+            account("secure")
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "ERR_CHAIN_NOT_SUPPORTED")]
+    fn get_prover_for_a_chain_without_provers_panics() {
+        let aggregator = aggregator();
+        let _ = aggregator.get_prover(token("arb"), U128(1));
+    }
+
+    #[test]
+    fn set_and_remove_chain_provers() {
+        let mut aggregator = aggregator();
+        aggregator.set_chain_provers(ChainKind::Arb, vec![prover("secure", None)]);
+        assert_eq!(
+            aggregator.get_chain_provers(ChainKind::Arb),
+            Some(vec![prover("secure", None)])
+        );
+        assert_eq!(aggregator.get_all_provers().len(), 3);
+
+        aggregator.remove_chain_provers(ChainKind::Arb);
+        assert_eq!(aggregator.get_chain_provers(ChainKind::Arb), None);
+    }
+
+    #[test]
     fn set_token_prices_sets_and_removes_many_at_once() {
         let mut aggregator = aggregator();
-        let other_token: OmniAddress = "eth:0x0000000000000000000000000000000000000002"
-            .parse()
-            .unwrap();
+        let other_token = address("eth", 2);
 
-        aggregator.set_token_prices(vec![(token(), None), (other_token.clone(), Some(U128(5)))]);
+        aggregator.set_token_prices(vec![
+            (token("eth"), None),
+            (other_token.clone(), Some(U128(5))),
+        ]);
 
-        assert_eq!(aggregator.get_token_price(token()), None);
+        assert_eq!(aggregator.get_token_price(token("eth")), None);
         assert_eq!(aggregator.get_token_price(other_token), Some(U128(5)));
     }
 
