@@ -1,19 +1,21 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 
+use near_plugins::{AccessControllable, Pausable};
 use near_sdk::json_types::U128;
 use near_sdk::test_utils::VMContextBuilder;
 use near_sdk::{
     borsh, test_vm_config, testing_env, AccountId, NearToken, PromiseOrValue, PromiseResult,
     RuntimeFeesConfig,
 };
+use omni_types::locker_args::FinTransferArgs;
 use omni_types::prover_result::{InitTransferMessage, ProverResult};
 use omni_types::sol_address::SolAddress;
 use omni_types::{ChainKind, EvmAddress, Fee, Nonce, OmniAddress, TransferId};
 
 use crate::fast_prover::FastProverConfig;
 use crate::storage::Decimals;
-use crate::Contract;
+use crate::{Contract, Role};
 
 const DAO: &str = "dao.testnet";
 const RELAYER: &str = "relayer.testnet";
@@ -468,4 +470,24 @@ fn get_unconfirmed_transfers_pages_through_all() {
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].0, id(2));
     assert!(contract.get_unconfirmed_transfers(Some(5), None).is_empty());
+}
+
+#[test]
+#[should_panic(expected = "Pausable: Method is paused")]
+fn fin_transfer_fast_is_paused_with_fin_transfer() {
+    let mut contract = contract();
+    set_env(DAO, NearToken::from_yoctonear(0), vec![]);
+    contract.acl_grant_role(Role::PauseManager.into(), account(DAO));
+    contract.acl_grant_role(Role::UnrestrictedRelayer.into(), account(RELAYER));
+    contract.pa_pause_feature("fin_transfer".to_string());
+
+    set_env(RELAYER, NearToken::from_near(1), vec![]);
+    let _ = contract.fin_transfer_fast(
+        FinTransferArgs {
+            chain_kind: ChainKind::Eth,
+            storage_deposit_actions: vec![],
+            prover_args: vec![],
+        },
+        account("fast"),
+    );
 }

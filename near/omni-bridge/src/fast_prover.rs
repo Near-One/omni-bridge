@@ -84,10 +84,11 @@ impl FastProvers {
 impl Contract {
     /// `fin_transfer` through a fast prover of `args.chain_kind`. The relayer
     /// pays for the `unconfirmed_transfers` entry from its storage balance
-    /// (see `required_balance_for_fast_transfer`).
+    /// (see `required_balance_for_fast_transfer`). Paused together with
+    /// `fin_transfer`.
     #[payable]
     #[trusted_relayer]
-    #[pause(except(roles(Role::DAO)))]
+    #[pause(name = "fin_transfer", except(roles(Role::DAO)))]
     pub fn fin_transfer_fast(
         &mut self,
         #[serializer(borsh)] args: FinTransferArgs,
