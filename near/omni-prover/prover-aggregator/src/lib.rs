@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use borsh::BorshDeserialize;
 use near_plugins::{access_control, access_control_any, AccessControlRole, AccessControllable};
 use near_sdk::borsh::BorshSerialize;
-use near_sdk::collections::LookupMap;
+use near_sdk::collections::{LookupMap, UnorderedMap};
 use near_sdk::json_types::U128;
 use near_sdk::serde::{Deserialize, Serialize};
 use near_sdk::{
@@ -29,6 +29,8 @@ const VERIFY_PROOF_CALLBACK_GAS: Gas = Gas::from_tgas(10);
 /// Prices: USD per smallest token unit × 10^30. USD values: USD × 10^6.
 /// So `usd = amount * price / 10^24`.
 const PRICE_SCALE: u128 = 1_000_000_000_000_000_000_000_000;
+
+const DEFAULT_PENDING_TRANSFERS_LIMIT: u64 = 100;
 
 #[derive(AccessControlRole, Deserialize, Serialize, Copy, Clone)]
 #[serde(crate = "near_sdk::serde")]
@@ -86,7 +88,7 @@ pub struct ProverAggregator {
     pub token_prices: LookupMap<OmniAddress, u128>,
     /// USD of the pending transfers verified by each prover itself, per chain.
     pub in_flight_usd: LookupMap<(ChainKind, AccountId), u128>,
-    pub pending_transfers: LookupMap<TransferId, PendingTransfer>,
+    pub pending_transfers: UnorderedMap<TransferId, PendingTransfer>,
 }
 
 #[near]
@@ -101,7 +103,7 @@ impl ProverAggregator {
             provers: BTreeMap::new(),
             token_prices: LookupMap::new(StorageKey::TokenPrices),
             in_flight_usd: LookupMap::new(StorageKey::InFlightUsd),
-            pending_transfers: LookupMap::new(StorageKey::PendingTransfers),
+            pending_transfers: UnorderedMap::new(StorageKey::PendingTransfers),
         };
 
         contract.acl_init_super_admin(env::predecessor_account_id());
@@ -350,6 +352,30 @@ impl ProverAggregator {
     #[allow(clippy::needless_pass_by_value)]
     pub fn get_pending_transfer(&self, transfer_id: TransferId) -> Option<PendingTransfer> {
         self.pending_transfers.get(&transfer_id)
+    }
+
+    pub fn get_pending_transfers_count(&self) -> u64 {
+        self.pending_transfers.len()
+    }
+
+    /// A page of the pending transfers, `limit` 100 by default. Removing a
+    /// transfer moves the last one into its place, so pages read between
+    /// removals may skip or repeat a transfer.
+    pub fn get_pending_transfers(
+        &self,
+        from_index: Option<u64>,
+        limit: Option<u64>,
+    ) -> Vec<(TransferId, PendingTransfer)> {
+        let keys = self.pending_transfers.keys_as_vector();
+        let values = self.pending_transfers.values_as_vector();
+        let from = from_index.unwrap_or(0);
+        let to = from
+            .saturating_add(limit.unwrap_or(DEFAULT_PENDING_TRANSFERS_LIMIT))
+            .min(keys.len());
+
+        (from..to)
+            .filter_map(|index| Some((keys.get(index)?, values.get(index)?)))
+            .collect()
     }
 }
 
@@ -764,6 +790,33 @@ mod tests {
     fn confirm_transfer_needs_the_trusted_relayer_role() {
         let mut aggregator = aggregator();
         let _ = aggregator.confirm_transfer(ChainKind::Eth, vec![]);
+    }
+
+    #[test]
+    fn get_pending_transfers_pages_through_all() {
+        let mut aggregator = aggregator();
+        assert!(verify(&mut aggregator, "fast", 1, 10).is_ok());
+        assert!(verify(&mut aggregator, "fast", 2, 20).is_ok());
+        assert!(verify_on(&mut aggregator, "base", "fast", 3, 30).is_ok());
+        assert_eq!(aggregator.get_pending_transfers_count(), 3);
+
+        let all = aggregator.get_pending_transfers(None, None);
+        assert_eq!(
+            all.iter()
+                .map(|(_, pending)| pending.usd.0)
+                .collect::<Vec<_>>(),
+            vec![10, 20, 30]
+        );
+        assert_eq!(all[2].1.chain_kind, ChainKind::Base);
+
+        let page = aggregator.get_pending_transfers(Some(1), Some(1));
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].0, id(2));
+        assert!(aggregator.get_pending_transfers(Some(5), None).is_empty());
+
+        aggregator.release_transfers(vec![id(1)]);
+        assert_eq!(aggregator.get_pending_transfers_count(), 2);
+        assert_eq!(aggregator.get_pending_transfers(None, None).len(), 2);
     }
 
     #[test]
