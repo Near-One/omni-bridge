@@ -55,6 +55,7 @@ pub enum BridgeError {
     TokenNotMigrated,
     TokenNotRegistered,
     TransferAlreadyFinalised,
+    TransferIdMismatch,
     TransferNotExist,
     UnknownFactory,
     UpdateFeeNotAllowedForTransfer,

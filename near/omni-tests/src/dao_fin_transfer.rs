@@ -179,6 +179,10 @@ mod tests {
         Ok(relayer_account
             .call(bridge_contract.id(), "fin_transfer")
             .args_borsh(FinTransferArgs {
+                transfer_id: omni_types::TransferId {
+                    origin_chain: init_transfer.sender.get_chain(),
+                    origin_nonce: init_transfer.origin_nonce,
+                },
                 chain_kind: ChainKind::Eth,
                 storage_deposit_actions,
                 prover_args: borsh::to_vec(&ProverResult::InitTransfer(init_transfer))?,

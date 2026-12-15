@@ -631,6 +631,10 @@ impl Contract {
             args.storage_deposit_actions.len() <= 3,
             BridgeError::InvalidStorageAccountsLen.as_ref()
         );
+        require!(
+            !self.finalised_transfers.contains(&args.transfer_id),
+            BridgeError::TransferAlreadyFinalised.as_ref()
+        );
         let mut main_promise = self.verify_proof(args.chain_kind, args.prover_args);
 
         let mut attached_deposit = env::attached_deposit();
@@ -648,6 +652,7 @@ impl Contract {
                     &args.storage_deposit_actions,
                     env::predecessor_account_id(),
                     args.chain_kind,
+                    args.transfer_id,
                 ),
         )
     }
@@ -659,6 +664,7 @@ impl Contract {
         #[serializer(borsh)] storage_deposit_actions: &Vec<StorageDepositAction>,
         #[serializer(borsh)] predecessor_account_id: AccountId,
         #[serializer(borsh)] chain_kind: ChainKind,
+        #[serializer(borsh)] transfer_id: TransferId,
     ) -> PromiseOrValue<Nonce> {
         let Ok(ProverResult::InitTransfer(init_transfer)) = Self::decode_prover_result(0) else {
             env::panic_str(BridgeError::InvalidProofMessage.to_string().as_str())
@@ -686,6 +692,11 @@ impl Contract {
             origin_transfer_id: None,
         };
 
+        require!(
+            transfer_message.get_transfer_id() == transfer_id,
+            BridgeError::TransferIdMismatch.as_ref()
+        );
+
         if let OmniAddress::Near(recipient) = transfer_message.recipient.clone() {
             self.process_fin_transfer_to_near(
                 recipient,
@@ -709,6 +720,10 @@ impl Contract {
         storage_deposit_actions: Vec<StorageDepositAction>,
     ) -> Promise {
         let origin_chain = init_transfer.sender.get_chain();
+        let transfer_id = TransferId {
+            origin_chain,
+            origin_nonce: init_transfer.origin_nonce,
+        };
         require!(
             init_transfer.token.get_chain() == origin_chain
                 && init_transfer.emitter_address.get_chain() == origin_chain,
@@ -738,6 +753,7 @@ impl Contract {
                     &storage_deposit_actions,
                     env::predecessor_account_id(),
                     origin_chain,
+                    transfer_id,
                 ),
         )
     }
