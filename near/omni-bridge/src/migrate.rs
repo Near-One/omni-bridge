@@ -11,14 +11,19 @@ use near_sdk::{
     collections::{LookupMap, LookupSet, UnorderedMap},
     env, near, AccountId, CryptoHash, PanicOnDefault,
 };
-use omni_types::{btc::UTXOChainConfig, ChainKind, Nonce, OmniAddress, TransferId};
+use omni_types::{
+    btc::UTXOChainConfig, ChainKind, Nonce, OmniAddress, TransferId, UnifiedTransferId,
+};
 
-/// The state before `fast_provers`.
+/// The deployed state: still has `finalised_utxo_transfers` and
+/// `fast_transfers`, and has no `fast_provers` yet.
 #[derive(BorshDeserialize, BorshSerialize, PanicOnDefault)]
 pub struct OldState {
     pub factories: LookupMap<ChainKind, OmniAddress>,
     pub pending_transfers: LookupMap<TransferId, TransferMessageStorage>,
     pub finalised_transfers: LookupSet<TransferId>,
+    pub finalised_utxo_transfers: LookupSet<UnifiedTransferId>,
+    pub fast_transfers: LookupMap<CryptoHash, Vec<u8>>,
     pub token_id_to_address: LookupMap<(ChainKind, AccountId), OmniAddress>,
     pub token_address_to_id: LookupMap<OmniAddress, AccountId>,
     pub token_decimals: LookupMap<OmniAddress, Decimals>,
