@@ -6,6 +6,7 @@ use near_plugins::{
     Upgradable,
 };
 
+use fast_prover::FastProvers;
 use near_sdk::borsh::{self, BorshDeserialize, BorshSerialize};
 use near_sdk::collections::{LookupMap, LookupSet, UnorderedMap};
 use near_sdk::json_types::{Base64VecU8, U128};
@@ -39,6 +40,7 @@ use strum::IntoEnumIterator;
 use token_lock::LockAction;
 
 mod btc;
+mod fast_prover;
 mod migrate;
 mod storage;
 mod token_lock;
@@ -72,7 +74,7 @@ const SET_METADATA_GAS: Gas = Gas::from_tgas(10);
 const NO_DEPOSIT: NearToken = NearToken::from_near(0);
 const ONE_YOCTO: NearToken = NearToken::from_yoctonear(1);
 const SEND_TOKENS_CALLBACK_GAS: Gas = Gas::from_tgas(15);
-const VERIFY_PROOF_GAS: Gas = Gas::from_tgas(50);
+const VERIFY_PROOF_GAS: Gas = Gas::from_tgas(30);
 const INIT_TRANSFER_RESUME_GAS: Gas = Gas::from_tgas(10);
 const SIGN_PATH: &str = "bridge-1";
 
@@ -101,6 +103,10 @@ enum StorageKey {
     LockedTokens,
     DeployedTokensV2,
     _Relayers,
+    FastProvers,
+    TokenPrices,
+    FastInFlightUsd,
+    UnconfirmedTransfers,
 }
 
 #[derive(AccessControlRole, Deserialize, Serialize, Copy, Clone)]
@@ -121,6 +127,8 @@ pub enum Role {
     RelayerManager,
     UnpauseManager,
     TokenDeployer,
+    PriceOperator,
+    LimitReleaser,
 }
 
 #[ext_contract(ext_token)]
@@ -241,6 +249,7 @@ pub struct Contract {
     pub utxo_chain_connectors: HashMap<ChainKind, UTXOChainConfig>,
     pub migrated_tokens: LookupMap<AccountId, AccountId>,
     pub locked_tokens: LookupMap<(ChainKind, AccountId), u128>,
+    pub fast_provers: FastProvers,
 }
 
 #[trusted_relayer(
@@ -297,6 +306,7 @@ impl Contract {
             utxo_chain_connectors: HashMap::new(),
             migrated_tokens: LookupMap::new(StorageKey::MigratedTokens),
             locked_tokens: LookupMap::new(StorageKey::LockedTokens),
+            fast_provers: FastProvers::new(),
         };
 
         contract.acl_init_super_admin(near_sdk::env::predecessor_account_id());
@@ -631,10 +641,6 @@ impl Contract {
             args.storage_deposit_actions.len() <= 3,
             BridgeError::InvalidStorageAccountsLen.as_ref()
         );
-        require!(
-            !self.finalised_transfers.contains(&args.transfer_id),
-            BridgeError::TransferAlreadyFinalised.as_ref()
-        );
         let mut main_promise = self.verify_proof(args.chain_kind, args.prover_args);
 
         let mut attached_deposit = env::attached_deposit();
@@ -652,7 +658,6 @@ impl Contract {
                     &args.storage_deposit_actions,
                     env::predecessor_account_id(),
                     args.chain_kind,
-                    args.transfer_id,
                 ),
         )
     }
@@ -664,7 +669,6 @@ impl Contract {
         #[serializer(borsh)] storage_deposit_actions: &Vec<StorageDepositAction>,
         #[serializer(borsh)] predecessor_account_id: AccountId,
         #[serializer(borsh)] chain_kind: ChainKind,
-        #[serializer(borsh)] transfer_id: TransferId,
     ) -> PromiseOrValue<Nonce> {
         let Ok(ProverResult::InitTransfer(init_transfer)) = Self::decode_prover_result(0) else {
             env::panic_str(BridgeError::InvalidProofMessage.to_string().as_str())
@@ -692,11 +696,6 @@ impl Contract {
             origin_transfer_id: None,
         };
 
-        require!(
-            transfer_message.get_transfer_id() == transfer_id,
-            BridgeError::TransferIdMismatch.as_ref()
-        );
-
         if let OmniAddress::Near(recipient) = transfer_message.recipient.clone() {
             self.process_fin_transfer_to_near(
                 recipient,
@@ -720,10 +719,6 @@ impl Contract {
         storage_deposit_actions: Vec<StorageDepositAction>,
     ) -> Promise {
         let origin_chain = init_transfer.sender.get_chain();
-        let transfer_id = TransferId {
-            origin_chain,
-            origin_nonce: init_transfer.origin_nonce,
-        };
         require!(
             init_transfer.token.get_chain() == origin_chain
                 && init_transfer.emitter_address.get_chain() == origin_chain,
@@ -753,7 +748,6 @@ impl Contract {
                     &storage_deposit_actions,
                     env::predecessor_account_id(),
                     origin_chain,
-                    transfer_id,
                 ),
         )
     }

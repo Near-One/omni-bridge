@@ -375,16 +375,6 @@ fn get_prover_result(recipient: Option<OmniAddress>) -> ProverResult {
     })
 }
 
-fn transfer_id_of(prover_result: &ProverResult) -> TransferId {
-    let ProverResult::InitTransfer(message) = prover_result else {
-        panic!("not an InitTransfer");
-    };
-    TransferId {
-        origin_chain: message.sender.get_chain(),
-        origin_nonce: message.origin_nonce,
-    }
-}
-
 #[test]
 fn test_fin_transfer_callback_near_success() {
     let mut contract = get_default_contract();
@@ -471,12 +461,8 @@ fn test_fin_transfer_callback_near_success() {
         ]),
     );
 
-    let result = contract.fin_transfer_callback(
-        &storage_actions,
-        predecessor.clone(),
-        ChainKind::Eth,
-        transfer_id_of(&prover_result),
-    );
+    let result =
+        contract.fin_transfer_callback(&storage_actions, predecessor.clone(), ChainKind::Eth);
 
     assert!(matches!(result, PromiseOrValue::Promise(_)));
     assert_eq!(
@@ -576,52 +562,7 @@ fn test_fin_transfer_callback_near_fails_without_locked_tokens() {
     );
 
     // Should panic because locked balance is insufficient.
-    let _ = contract.fin_transfer_callback(
-        &storage_actions,
-        predecessor.clone(),
-        ChainKind::Eth,
-        transfer_id_of(&prover_result),
-    );
-}
-
-#[test]
-#[should_panic(expected = "ERR_TRANSFER_ID_MISMATCH")]
-fn test_fin_transfer_callback_transfer_id_mismatch() {
-    let mut contract = get_default_contract();
-    contract.factories.insert(
-        &ChainKind::Eth,
-        &OmniAddress::Eth(EvmAddress::from_str(DEFAULT_ETH_USER_ADDRESS).unwrap()),
-    );
-    contract.token_decimals.insert(
-        &OmniAddress::Near(AccountId::try_from(DEFAULT_FT_CONTRACT_ACCOUNT.to_string()).unwrap()),
-        &Decimals {
-            decimals: 24,
-            origin_decimals: 24,
-        },
-    );
-    let predecessor = AccountId::try_from(DEFAULT_NEAR_USER_ACCOUNT.to_string()).unwrap();
-    let prover_result = get_prover_result(None);
-
-    setup_test_env(
-        predecessor.clone(),
-        NearToken::from_near(1),
-        Some(vec![PromiseResult::Successful(
-            borsh::to_vec(&prover_result).unwrap(),
-        )]),
-    );
-
-    let other_transfer_id = TransferId {
-        origin_nonce: DEFAULT_NONCE + 1,
-        ..transfer_id_of(&prover_result)
-    };
-    contract
-        .fin_transfer_callback(
-            &get_default_storage_deposit_actions(),
-            predecessor,
-            ChainKind::Eth,
-            other_transfer_id,
-        )
-        .detach();
+    let _ = contract.fin_transfer_callback(&storage_actions, predecessor.clone(), ChainKind::Eth);
 }
 
 #[test]
@@ -668,12 +609,8 @@ fn test_fin_transfer_callback_non_near_success() {
         )]),
     );
 
-    let result = contract.fin_transfer_callback(
-        &storage_actions,
-        predecessor.clone(),
-        ChainKind::Eth,
-        transfer_id_of(&prover_result),
-    );
+    let result =
+        contract.fin_transfer_callback(&storage_actions, predecessor.clone(), ChainKind::Eth);
 
     // For non-NEAR recipients, should return u64 value of current_destination_nonce
     match result {
@@ -800,12 +737,7 @@ fn test_fin_transfer_callback_invalid_proof() {
     );
 
     contract
-        .fin_transfer_callback(
-            &storage_actions,
-            predecessor,
-            ChainKind::Eth,
-            transfer_id_of(&get_prover_result(None)),
-        )
+        .fin_transfer_callback(&storage_actions, predecessor, ChainKind::Eth)
         .detach();
 }
 
@@ -832,12 +764,7 @@ fn test_fin_transfer_callback_unknown_factory() {
     );
 
     contract
-        .fin_transfer_callback(
-            &storage_actions,
-            predecessor,
-            ChainKind::Eth,
-            transfer_id_of(&get_prover_result(None)),
-        )
+        .fin_transfer_callback(&storage_actions, predecessor, ChainKind::Eth)
         .detach();
 }
 
@@ -868,12 +795,7 @@ fn test_fin_transfer_callback_proof_chain_mismatch() {
     );
 
     contract
-        .fin_transfer_callback(
-            &storage_actions,
-            predecessor,
-            ChainKind::Base,
-            transfer_id_of(&get_prover_result(None)),
-        )
+        .fin_transfer_callback(&storage_actions, predecessor, ChainKind::Base)
         .detach();
 }
 
@@ -1068,12 +990,7 @@ fn run_fin_transfer_from_eth_to_near(contract: &mut Contract, token_id: &Account
         ]),
     );
 
-    let result = contract.fin_transfer_callback(
-        &storage_actions,
-        recipient,
-        ChainKind::Eth,
-        transfer_id_of(&prover_result),
-    );
+    let result = contract.fin_transfer_callback(&storage_actions, recipient, ChainKind::Eth);
     assert!(matches!(result, PromiseOrValue::Promise(_)));
 }
 
@@ -1204,7 +1121,6 @@ fn test_fin_transfer_callback_non_near_locks_tokens_for_unbound_token() {
         &get_default_storage_deposit_actions(),
         predecessor,
         ChainKind::Eth,
-        transfer_id_of(&prover_result),
     );
 
     assert!(matches!(result, PromiseOrValue::Value(_)));

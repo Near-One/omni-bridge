@@ -1,6 +1,6 @@
 use near_sdk::{near, AccountId};
 
-use crate::{ChainKind, OmniAddress, TransferId};
+use crate::{ChainKind, OmniAddress};
 
 #[near(serializers = [borsh, json])]
 #[derive(Clone)]
@@ -16,9 +16,6 @@ pub struct FinTransferArgs {
     pub chain_kind: ChainKind,
     pub storage_deposit_actions: Vec<StorageDepositAction>,
     pub prover_args: Vec<u8>,
-    /// The transfer the proof is for. The bridge rejects a finalised transfer
-    /// before verifying the proof, and the proof must be for this transfer.
-    pub transfer_id: TransferId,
 }
 
 #[near(serializers = [borsh, json])]

@@ -239,10 +239,6 @@ mod tests {
         relayer_account
             .call(locker_contract.id(), "fin_transfer")
             .args_borsh(FinTransferArgs {
-                transfer_id: omni_types::TransferId {
-                    origin_chain: omni_types::ChainKind::Eth,
-                    origin_nonce: 1,
-                },
                 chain_kind: omni_types::ChainKind::Eth,
                 storage_deposit_actions,
                 prover_args: borsh::to_vec(&ProverResult::InitTransfer(InitTransferMessage {
@@ -361,10 +357,6 @@ mod tests {
         relayer_account
             .call(locker_contract.id(), "fin_transfer")
             .args_borsh(FinTransferArgs {
-                transfer_id: omni_types::TransferId {
-                    origin_chain: omni_types::ChainKind::Eth,
-                    origin_nonce: 1,
-                },
                 chain_kind: ChainKind::Eth,
                 storage_deposit_actions: Vec::new(),
                 prover_args: borsh::to_vec(&ProverResult::InitTransfer(InitTransferMessage {
@@ -391,123 +383,6 @@ mod tests {
             get_locked_tokens(&locker_contract, destination_chain, token_contract.id()).await?;
 
         assert_eq!(locked_after.0, locked_before.0 + amount);
-
-        Ok(())
-    }
-
-    /// `fin_transfer` to Base of the transfer with `proof_nonce`, naming
-    /// `transfer_id_nonce` as its transfer id.
-    async fn fin_transfer_to_base(
-        relayer_account: &near_workspaces::Account,
-        locker_contract: &Contract,
-        deposit: NearToken,
-        transfer_id_nonce: u64,
-        proof_nonce: u64,
-    ) -> anyhow::Result<near_workspaces::result::ExecutionFinalResult> {
-        Ok(relayer_account
-            .call(locker_contract.id(), "fin_transfer")
-            .args_borsh(FinTransferArgs {
-                transfer_id: omni_types::TransferId {
-                    origin_chain: ChainKind::Eth,
-                    origin_nonce: transfer_id_nonce,
-                },
-                chain_kind: ChainKind::Eth,
-                storage_deposit_actions: Vec::new(),
-                prover_args: borsh::to_vec(&ProverResult::InitTransfer(InitTransferMessage {
-                    origin_nonce: proof_nonce,
-                    token: eth_token_address(),
-                    recipient: base_eoa_address(),
-                    amount: U128(1_000),
-                    fee: Fee {
-                        fee: U128(0),
-                        native_fee: U128(0),
-                    },
-                    sender: eth_eoa_address(),
-                    msg: String::new(),
-                    emitter_address: eth_factory_address(),
-                }))?,
-            })
-            .deposit(deposit)
-            .max_gas()
-            .transact()
-            .await?)
-    }
-
-    async fn is_transfer_finalised(
-        locker_contract: &Contract,
-        origin_nonce: u64,
-    ) -> anyhow::Result<bool> {
-        Ok(locker_contract
-            .view("is_transfer_finalised")
-            .args_json(json!({
-                "transfer_id": omni_types::TransferId {
-                    origin_chain: ChainKind::Eth,
-                    origin_nonce,
-                },
-            }))
-            .await?
-            .json()?)
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn test_fin_transfer_checks_transfer_id(
-        build_artifacts: &BuildArtifacts,
-    ) -> anyhow::Result<()> {
-        let TestSetup {
-            locker_contract,
-            relayer_account,
-            required_balance_for_fin_transfer,
-            ..
-        } = setup_contracts(false, true, build_artifacts).await?;
-
-        let required_balance_for_account: NearToken = locker_contract
-            .view("required_balance_for_account")
-            .await?
-            .json()?;
-        let required_balance_for_init_transfer: NearToken = locker_contract
-            .view("required_balance_for_init_transfer")
-            .args_json(json!({
-                "msg": None::<String>,
-            }))
-            .await?
-            .json()?;
-        relayer_account
-            .call(locker_contract.id(), "storage_deposit")
-            .args_json(json!({
-                "account_id": relayer_account.id(),
-            }))
-            .deposit(
-                required_balance_for_account
-                    .saturating_add(required_balance_for_init_transfer.saturating_mul(3)),
-            )
-            .max_gas()
-            .transact()
-            .await?
-            .into_result()?;
-
-        let deposit = required_balance_for_fin_transfer;
-
-        let result =
-            fin_transfer_to_base(&relayer_account, &locker_contract, deposit, 1, 1).await?;
-        assert!(result.is_success(), "{:?}", result.failures());
-        assert!(is_transfer_finalised(&locker_contract, 1).await?);
-
-        // A finalised transfer is rejected by `fin_transfer` itself, before the prover.
-        let result =
-            fin_transfer_to_base(&relayer_account, &locker_contract, deposit, 1, 1).await?;
-        assert!(result.receipt_outcomes()[0].is_failure());
-        assert!(format!("{:?}", result.into_result().unwrap_err())
-            .contains("ERR_TRANSFER_ALREADY_FINALISED"));
-
-        // The proof of the finalised transfer, named as a new one, fails in the callback.
-        let result =
-            fin_transfer_to_base(&relayer_account, &locker_contract, deposit, 2, 1).await?;
-        assert!(result.receipt_outcomes()[0].is_success());
-        assert!(
-            format!("{:?}", result.into_result().unwrap_err()).contains("ERR_TRANSFER_ID_MISMATCH")
-        );
-        assert!(!is_transfer_finalised(&locker_contract, 2).await?);
 
         Ok(())
     }
@@ -570,10 +445,6 @@ mod tests {
         let result = relayer_account
             .call(locker_contract.id(), "fin_transfer")
             .args_borsh(FinTransferArgs {
-                transfer_id: omni_types::TransferId {
-                    origin_chain: omni_types::ChainKind::Eth,
-                    origin_nonce: 1,
-                },
                 chain_kind: omni_types::ChainKind::Eth,
                 storage_deposit_actions,
                 prover_args: borsh::to_vec(&ProverResult::InitTransfer(InitTransferMessage {
@@ -782,10 +653,6 @@ mod tests {
         let result = random_account
             .call(locker_contract.id(), "fin_transfer")
             .args_borsh(FinTransferArgs {
-                transfer_id: omni_types::TransferId {
-                    origin_chain: omni_types::ChainKind::Eth,
-                    origin_nonce: 1,
-                },
                 chain_kind: ChainKind::Eth,
                 storage_deposit_actions: vec![StorageDepositAction {
                     token_id: token_contract.id().clone(),

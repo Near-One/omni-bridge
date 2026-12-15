@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    fast_prover::FastProvers,
     storage::{Decimals, TransferMessageStorage},
     Contract, ContractExt,
 };
@@ -10,17 +11,14 @@ use near_sdk::{
     collections::{LookupMap, LookupSet, UnorderedMap},
     env, near, AccountId, CryptoHash, PanicOnDefault,
 };
-use omni_types::{
-    btc::UTXOChainConfig, ChainKind, Nonce, OmniAddress, TransferId, UnifiedTransferId,
-};
+use omni_types::{btc::UTXOChainConfig, ChainKind, Nonce, OmniAddress, TransferId};
 
+/// The state before `fast_provers`.
 #[derive(BorshDeserialize, BorshSerialize, PanicOnDefault)]
 pub struct OldState {
     pub factories: LookupMap<ChainKind, OmniAddress>,
     pub pending_transfers: LookupMap<TransferId, TransferMessageStorage>,
     pub finalised_transfers: LookupSet<TransferId>,
-    pub finalised_utxo_transfers: LookupSet<UnifiedTransferId>,
-    pub fast_transfers: LookupMap<CryptoHash, Vec<u8>>,
     pub token_id_to_address: LookupMap<(ChainKind, AccountId), OmniAddress>,
     pub token_address_to_id: LookupMap<OmniAddress, AccountId>,
     pub token_decimals: LookupMap<OmniAddress, Decimals>,
@@ -65,6 +63,7 @@ impl Contract {
                 utxo_chain_connectors: old_state.utxo_chain_connectors,
                 migrated_tokens: old_state.migrated_tokens,
                 locked_tokens: old_state.locked_tokens,
+                fast_provers: FastProvers::new(),
             }
         } else {
             env::panic_str("Old state not found. Migration is not needed.")

@@ -253,10 +253,6 @@ mod tests {
             emitter_address: factory(proof_chain),
         });
         FinTransferArgs {
-            transfer_id: omni_types::TransferId {
-                origin_chain: sender(proof_chain).get_chain(),
-                origin_nonce: 1,
-            },
             chain_kind,
             storage_deposit_actions: vec![StorageDepositAction {
                 token_id: token_contract.clone(),

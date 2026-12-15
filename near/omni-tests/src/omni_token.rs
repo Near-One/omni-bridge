@@ -1206,10 +1206,6 @@ mod tests {
         locker_contract
             .call("fin_transfer")
             .args_borsh(FinTransferArgs {
-                transfer_id: omni_types::TransferId {
-                    origin_chain: sender.get_chain(),
-                    origin_nonce: 1,
-                },
                 chain_kind: emitter_address.get_chain(),
                 storage_deposit_actions,
                 prover_args: borsh::to_vec(&ProverResult::InitTransfer(InitTransferMessage {

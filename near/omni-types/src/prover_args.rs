@@ -1,13 +1,6 @@
-use near_sdk::{near, AccountId};
+use near_sdk::near;
 
 use crate::prover_result::ProofKind;
-
-#[near(serializers=[borsh])]
-#[derive(Debug, Clone)]
-pub struct AggregatorVerifyProofArgs {
-    pub prover_account_id: AccountId,
-    pub prover_args: Vec<u8>,
-}
 
 #[near(serializers=[borsh])]
 #[derive(Debug, Clone)]
