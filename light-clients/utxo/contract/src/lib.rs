@@ -514,6 +514,53 @@ impl BtcLightClient {
                 .unwrap_or_else(|| env::panic_str(ERR_KEY_NOT_EXIST));
         }
     }
+
+    /// Removes the last `num_blocks` blocks from the mainchain and moves the tip down.
+    ///
+    /// Emergency tool for when the mainchain has followed a branch that is too deep
+    /// to be replaced by an automatic reorg within the gas limit. Fork blocks
+    /// stored in `headers_pool` are not touched. For a deep branch call it several
+    /// times with a batch size that fits into the gas limit.
+    ///
+    /// Not access controlled: anyone can call it. Intended for testnet recovery only.
+    ///
+    /// # Panics
+    /// If `num_blocks` is zero or would remove the oldest stored mainchain block
+    pub fn trim_mainchain(&mut self, num_blocks: u64) {
+        require!(num_blocks > 0, "ERR_NOTHING_TO_TRIM");
+
+        let tip_height = self.get_last_block_height();
+        let initial_height = self
+            .headers_pool
+            .get(&self.mainchain_initial_blockhash)
+            .unwrap_or_else(|| env::panic_str(ERR_KEY_NOT_EXIST))
+            .block_height;
+        require!(
+            tip_height - initial_height >= num_blocks,
+            "ERR_TRIM_BELOW_INITIAL_BLOCK"
+        );
+
+        let new_tip_height = tip_height - num_blocks;
+        for height in (new_tip_height + 1)..=tip_height {
+            let blockhash = self
+                .mainchain_height_to_header
+                .remove(&height)
+                .unwrap_or_else(|| env::panic_str(ERR_KEY_NOT_EXIST));
+            self.remove_block_header(&blockhash);
+        }
+
+        self.mainchain_tip_blockhash = self
+            .mainchain_height_to_header
+            .get(&new_tip_height)
+            .unwrap_or_else(|| env::panic_str(ERR_KEY_NOT_EXIST));
+
+        log!(
+            "Trimmed {} blocks from mainchain: new tip {} at height {}",
+            num_blocks,
+            self.mainchain_tip_blockhash,
+            new_tip_height
+        );
+    }
 }
 
 impl BtcLightClient {
@@ -1451,6 +1498,78 @@ mod tests {
         let relayer: near_sdk::AccountId = "relayer.near".parse().unwrap();
         grant_role(&mut contract, Role::UnrestrictedSubmitBlocks, &relayer);
         let _ = contract.submit_blocks(real_block_headers_685440_to_685451()[1..2].to_vec());
+    }
+
+    // genesis (0) -> fork_block_header_example (1) -> fork_block_header_example_2 (2)
+    fn init_chain_of_three() -> BtcLightClient {
+        let mut contract = BtcLightClient::init(get_default_init_args_with_skip_pow());
+        contract.submit_block_header(fork_block_header_example(), contract.skip_pow_verification);
+        contract.submit_block_header(
+            fork_block_header_example_2(),
+            contract.skip_pow_verification,
+        );
+        assert_eq!(contract.get_last_block_height(), 2);
+        contract
+    }
+
+    #[test]
+    fn test_trim_mainchain() {
+        let mut contract = init_chain_of_three();
+        let trimmed = [fork_block_header_example(), fork_block_header_example_2()]
+            .map(|header| header.block_hash());
+
+        contract.trim_mainchain(2);
+
+        assert_eq!(contract.get_last_block_height(), 0);
+        assert_eq!(
+            contract.get_last_block_header().block_hash,
+            genesis_block_header().block_hash()
+        );
+        assert_eq!(contract.get_mainchain_size(), 1);
+        for (height, blockhash) in [(1, &trimmed[0]), (2, &trimmed[1])] {
+            assert!(contract.get_block_hash_by_height(height).is_none());
+            assert!(contract
+                .get_height_by_block_hash(blockhash.clone())
+                .is_none());
+            assert!(contract.headers_pool.get(blockhash).is_none());
+        }
+
+        // The other branch now extends the tip directly, without a reorg
+        contract.submit_block_header(block_header_example(), contract.skip_pow_verification);
+        assert_eq!(contract.get_last_block_height(), 1);
+        assert_eq!(
+            contract.get_block_hash_by_height(1).unwrap(),
+            block_header_example().block_hash()
+        );
+    }
+
+    #[test]
+    fn test_trim_mainchain_in_batches() {
+        let mut contract = init_chain_of_three();
+
+        contract.trim_mainchain(1);
+        assert_eq!(
+            contract.get_last_block_header().block_hash,
+            fork_block_header_example().block_hash()
+        );
+        assert!(contract.get_block_hash_by_height(2).is_none());
+
+        contract.trim_mainchain(1);
+        assert_eq!(contract.get_last_block_height(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "ERR_TRIM_BELOW_INITIAL_BLOCK")]
+    fn test_trim_mainchain_below_initial_block() {
+        let mut contract = init_chain_of_three();
+        contract.trim_mainchain(3);
+    }
+
+    #[test]
+    #[should_panic(expected = "ERR_NOTHING_TO_TRIM")]
+    fn test_trim_mainchain_zero_blocks() {
+        let mut contract = init_chain_of_three();
+        contract.trim_mainchain(0);
     }
 
     #[test]
