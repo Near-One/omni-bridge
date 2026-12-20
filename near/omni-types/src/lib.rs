@@ -509,7 +509,29 @@ impl<'de> Deserialize<'de> for OmniAddress {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum BridgeOnTransferMsg {
     InitTransfer(InitTransferMsg),
+    UtxoFinTransfer(UtxoFinTransferMsg),
     SwapMigratedToken,
+}
+
+/// Legacy UTXO deposit msg, still sent by older clients via UTXO connectors.
+/// Handled as a plain [`InitTransferMsg`]; the `utxo_id` field is ignored.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct UtxoFinTransferMsg {
+    pub recipient: OmniAddress,
+    pub relayer_fee: U128,
+    pub msg: BoundedString<MAX_INIT_TRANSFER_MSG_LEN>,
+}
+
+impl From<UtxoFinTransferMsg> for InitTransferMsg {
+    fn from(value: UtxoFinTransferMsg) -> Self {
+        Self {
+            recipient: value.recipient,
+            fee: value.relayer_fee,
+            native_token_fee: U128(0),
+            msg: (!value.msg.as_str().is_empty()).then_some(value.msg),
+            external_id: None,
+        }
+    }
 }
 
 /// Maximum byte length for `InitTransferMsg::msg` — caps the user-supplied hook payload

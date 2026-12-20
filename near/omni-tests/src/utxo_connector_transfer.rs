@@ -179,6 +179,70 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
+    async fn connector_legacy_utxo_fin_transfer_creates_init_transfer(
+        build_artifacts: &BuildArtifacts,
+    ) -> anyhow::Result<()> {
+        let env = TestEnv::new(build_artifacts).await?;
+        let amount: u128 = 100_000_000;
+
+        let connector_balance_before =
+            get_balance(&env.token_contract, env.utxo_connector.id()).await?;
+
+        // Legacy msg format, as the connector forwards it after injecting `utxo_id`.
+        let legacy_msg = json!({
+            "UtxoFinTransfer": {
+                "msg": "",
+                "recipient": base_eoa_address(),
+                "relayer_fee": "1700",
+                "utxo_id": "fe3fcba7f82b39840ba07e9db962090fd99f505fc655fd2bbc49a1b2e0697e41@0",
+            }
+        })
+        .to_string();
+
+        let result = env
+            .relayer_account
+            .call(env.utxo_connector.id(), "verify_deposit")
+            .args_json(json!({
+                "amount": U128(amount),
+                "msg": legacy_msg,
+            }))
+            .max_gas()
+            .transact()
+            .await?;
+
+        assert!(
+            result.failures().is_empty(),
+            "Unexpected failures: {:?}",
+            result.failures()
+        );
+
+        let connector_balance_after =
+            get_balance(&env.token_contract, env.utxo_connector.id()).await?;
+        assert_eq!(
+            connector_balance_before.0,
+            connector_balance_after.0 + amount,
+            "Connector should have spent the deposited amount"
+        );
+
+        let transfer_message = get_transfer_message(&env.bridge_contract)
+            .await
+            .expect("Transfer message should be created");
+        assert_eq!(transfer_message.amount.0, amount);
+        assert_eq!(transfer_message.recipient, base_eoa_address());
+        assert_eq!(
+            transfer_message.sender,
+            OmniAddress::Near(env.utxo_connector.id().clone())
+        );
+        assert_eq!(transfer_message.fee.fee.0, 1700);
+        assert_eq!(transfer_message.fee.native_fee.0, 0);
+        assert_eq!(transfer_message.msg, "");
+        assert!(transfer_message.origin_transfer_id.is_none());
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn connector_init_transfer_with_native_fee_fails(
         build_artifacts: &BuildArtifacts,
     ) -> anyhow::Result<()> {

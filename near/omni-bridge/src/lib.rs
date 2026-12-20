@@ -263,6 +263,13 @@ impl Contract {
             BridgeOnTransferMsg::InitTransfer(init_transfer_msg) => {
                 self.init_transfer(sender_id, signer_id, token_id, amount, init_transfer_msg)
             }
+            BridgeOnTransferMsg::UtxoFinTransfer(utxo_fin_transfer_msg) => self.init_transfer(
+                sender_id,
+                signer_id,
+                token_id,
+                amount,
+                utxo_fin_transfer_msg.into(),
+            ),
             #[allow(unreachable_code)]
             BridgeOnTransferMsg::SwapMigratedToken => {
                 env::panic_str("SwapMigratedToken is paused");
