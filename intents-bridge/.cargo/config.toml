@@ -1,0 +1,2 @@
+[target.'cfg(all(near, target_family="wasm"))']
+rustflags = ["--remap-path-prefix=.=src", "--remap-path-prefix=${HOME}=/"]
