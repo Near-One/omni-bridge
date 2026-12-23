@@ -1,5 +1,7 @@
+use std::any::Any;
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 use near_contract_standards::storage_management::StorageBalance;
 use near_plugins::{AccessControllable, Pausable};
@@ -22,7 +24,7 @@ use crate::storage::Decimals;
 use crate::token_lock::LockAction;
 use crate::{Contract, Role};
 
-const DAO: &str = "dao.testnet";
+pub(super) const DAO: &str = "dao.testnet";
 const RELAYER: &str = "relayer.testnet";
 const FACTORY: &str = "0x1234567890123456789012345678901234567890";
 const TOKEN: &str = "ft_contract.testnet";
@@ -32,18 +34,29 @@ const LOCKED: u128 = 1_000_000;
 /// The USD value equals the amount.
 const PRICE_ONE_TO_ONE: u128 = 1_000_000_000_000_000_000_000_000;
 
+/// Building the VM config is slow, and every `set_env` needs one. `Any`, because
+/// near-sdk does not export its type.
+pub(super) fn cached<T: Clone + Send + Sync + 'static>(build: fn() -> T) -> T {
+    static CONFIG: OnceLock<Box<dyn Any + Send + Sync>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| Box::new(build()))
+        .downcast_ref::<T>()
+        .unwrap()
+        .clone()
+}
+
 fn account(name: &str) -> AccountId {
     name.parse().unwrap()
 }
 
-fn set_env(predecessor: &str, deposit: NearToken, promise_results: Vec<PromiseResult>) {
+pub(super) fn set_env(predecessor: &str, deposit: NearToken, promise_results: Vec<PromiseResult>) {
     testing_env!(
         VMContextBuilder::new()
             .predecessor_account_id(account(predecessor))
             .signer_account_id(account(predecessor))
             .attached_deposit(deposit)
             .build(),
-        test_vm_config(),
+        cached(test_vm_config),
         RuntimeFeesConfig::test(),
         HashMap::default(),
         promise_results,
@@ -67,7 +80,7 @@ fn prover(name: &str, usd_limit: u128) -> FastProverConfig {
 
 /// Eth has fast provers `fast` (limit 100) and `safe` (limit 200). The relayer
 /// has a storage balance. Transfers go from Eth to NEAR.
-fn contract() -> Contract {
+pub(super) fn contract() -> Contract {
     set_env(DAO, NearToken::from_yoctonear(0), vec![]);
     let mut contract = Contract::new(account("mpc.testnet"), account("wnear.testnet"));
     contract.factories.insert(&ChainKind::Eth, &factory());
@@ -96,7 +109,7 @@ fn contract() -> Contract {
 }
 
 /// Transfers with different amounts are different transfers.
-fn message(origin_nonce: u64, amount: u128) -> InitTransferMessage {
+pub(super) fn message(origin_nonce: u64, amount: u128) -> InitTransferMessage {
     InitTransferMessage {
         origin_nonce,
         token: token(),
@@ -109,47 +122,49 @@ fn message(origin_nonce: u64, amount: u128) -> InitTransferMessage {
     }
 }
 
-fn message_with_msg(origin_nonce: u64, amount: u128) -> InitTransferMessage {
+pub(super) fn message_with_msg(origin_nonce: u64, amount: u128) -> InitTransferMessage {
     InitTransferMessage {
         msg: "call".to_string(),
         ..message(origin_nonce, amount)
     }
 }
 
-fn hash(message: &InitTransferMessage) -> Base58CryptoHash {
+pub(super) fn hash(message: &InitTransferMessage) -> Base58CryptoHash {
     content_hash(message).into()
 }
 
-/// The proof, and the storage balance of the recipient.
+/// The proof, and the storage balances of the recipient and the relayer.
 fn proven(message: InitTransferMessage) -> Vec<PromiseResult> {
+    let storage_balance = serde_json::to_vec(&Some(StorageBalance {
+        total: NearToken::from_near(1),
+        available: NearToken::from_near(0),
+    }))
+    .unwrap();
     vec![
         PromiseResult::Successful(borsh::to_vec(&ProverResult::InitTransfer(message)).unwrap()),
-        PromiseResult::Successful(
-            serde_json::to_vec(&Some(StorageBalance {
-                total: NearToken::from_near(1),
-                available: NearToken::from_near(0),
-            }))
-            .unwrap(),
-        ),
+        PromiseResult::Successful(storage_balance.clone()),
+        PromiseResult::Successful(storage_balance),
     ]
 }
 
 fn storage_actions() -> Vec<StorageDepositAction> {
-    vec![StorageDepositAction {
-        token_id: account(TOKEN),
-        account_id: account(RECIPIENT),
-        storage_deposit_amount: None,
-    }]
+    [RECIPIENT, RELAYER]
+        .map(|name| StorageDepositAction {
+            token_id: account(TOKEN),
+            account_id: account(name),
+            storage_deposit_amount: None,
+        })
+        .to_vec()
 }
 
-fn id(origin_nonce: u64) -> TransferId {
+pub(super) fn id(origin_nonce: u64) -> TransferId {
     TransferId {
         origin_chain: ChainKind::Eth,
         origin_nonce,
     }
 }
 
-fn fin_fast_message(
+pub(super) fn fin_fast_message(
     contract: &mut Contract,
     prover: &str,
     message: InitTransferMessage,
@@ -173,7 +188,10 @@ fn fin_fast(
 }
 
 /// The normal `fin_transfer` with a proof from the secure prover.
-fn secure(contract: &mut Contract, message: InitTransferMessage) -> PromiseOrValue<Nonce> {
+pub(super) fn secure(
+    contract: &mut Contract,
+    message: InitTransferMessage,
+) -> PromiseOrValue<Nonce> {
     set_env(RELAYER, NearToken::from_near(1), proven(message));
     contract.fin_transfer_callback(&storage_actions(), account(RELAYER), ChainKind::Eth)
 }
@@ -204,7 +222,7 @@ fn secure_pays(contract: &mut Contract, message: InitTransferMessage) {
 }
 
 /// Everything paid out so far: each payout unlocks its amount.
-fn paid_out(contract: &Contract) -> u128 {
+pub(super) fn paid_out(contract: &Contract) -> u128 {
     LOCKED
         - contract
             .get_locked_tokens(ChainKind::Eth, account(TOKEN))
@@ -212,8 +230,7 @@ fn paid_out(contract: &Contract) -> u128 {
             .0
 }
 
-/// The result of `ft_transfer_call` of a fast payout.
-fn resolve_fast_call(contract: &mut Contract, message: &InitTransferMessage, used: u128) {
+fn set_call_result(used: u128) {
     set_env(
         "contract.testnet",
         NearToken::from_yoctonear(0),
@@ -221,30 +238,63 @@ fn resolve_fast_call(contract: &mut Contract, message: &InitTransferMessage, use
             serde_json::to_vec(&U128(used)).unwrap(),
         )],
     );
+}
+
+fn transfer_message(message: &InitTransferMessage) -> TransferMessage {
+    TransferMessage {
+        origin_nonce: message.origin_nonce,
+        token: message.token.clone(),
+        amount: message.amount,
+        recipient: message.recipient.clone(),
+        fee: message.fee.clone(),
+        sender: message.sender.clone(),
+        msg: message.msg.clone(),
+        destination_nonce: 0,
+        origin_transfer_id: None,
+    }
+}
+
+fn unlocked(message: &InitTransferMessage) -> Vec<LockAction> {
+    vec![LockAction::Unlocked {
+        chain_kind: ChainKind::Eth,
+        token_id: account(TOKEN),
+        amount: message.amount.0,
+    }]
+}
+
+/// The result of `ft_transfer_call` of a fast payout.
+pub(super) fn resolve_fast_call(
+    contract: &mut Contract,
+    message: &InitTransferMessage,
+    used: u128,
+) {
+    set_call_result(used);
     contract.fast_transfer_send_tokens_callback(
-        TransferMessage {
-            origin_nonce: message.origin_nonce,
-            token: message.token.clone(),
-            amount: message.amount,
-            recipient: message.recipient.clone(),
-            fee: message.fee.clone(),
-            sender: message.sender.clone(),
-            msg: message.msg.clone(),
-            destination_nonce: 1,
-            origin_transfer_id: None,
-        },
+        transfer_message(message),
         &account(RELAYER),
         true,
-        vec![LockAction::Unlocked {
-            chain_kind: ChainKind::Eth,
-            token_id: account(TOKEN),
-            amount: message.amount.0,
-        }],
+        unlocked(message),
         content_hash(message),
     );
 }
 
-fn in_flight(contract: &Contract, prover: &str) -> u128 {
+/// The result of `ft_transfer_call` of a payout through the secure prover.
+pub(super) fn resolve_secure_call(
+    contract: &mut Contract,
+    message: &InitTransferMessage,
+    used: u128,
+) {
+    set_call_result(used);
+    contract.fin_transfer_send_tokens_callback(
+        transfer_message(message),
+        &account(RELAYER),
+        true,
+        &account(RELAYER),
+        unlocked(message),
+    );
+}
+
+pub(super) fn in_flight(contract: &Contract, prover: &str) -> u128 {
     contract
         .get_fast_in_flight_usd(ChainKind::Eth, account(prover))
         .0
@@ -796,4 +846,115 @@ fn fast_transfer_pauser_cannot_unpause() {
     let mut contract = contract();
     pause_fast(&mut contract, None);
     contract.unpause_fast_transfers(None);
+}
+
+#[test]
+#[should_panic(expected = "ERR_FAST_TRANSFER_MSG_TOO_LONG")]
+fn fin_transfer_fast_callback_with_a_long_msg_panics() {
+    let mut contract = contract();
+    let mut transfer = message(1, 60);
+    transfer.msg = "a".repeat(1025);
+    let _ = fin_fast_message(&mut contract, "fast", transfer);
+}
+
+/// The mocked VM enforces the log limit.
+fn finish_call_with_the_longest_msg(used: u128) {
+    let mut contract = contract();
+    let mut transfer = message(1, 60);
+    // Each byte takes 6 in JSON.
+    transfer.msg = "\u{1}".repeat(1024);
+    let _ = fin_fast_message(&mut contract, "fast", transfer.clone());
+    resolve_fast_call(&mut contract, &transfer, used);
+}
+
+#[test]
+fn accepted_call_with_the_longest_msg_fits_the_log_limit() {
+    finish_call_with_the_longest_msg(60);
+}
+
+#[test]
+fn refused_call_with_the_longest_msg_fits_the_log_limit() {
+    finish_call_with_the_longest_msg(0);
+}
+
+/// A fast `ft_transfer_call` whose callback failed.
+fn contract_with_a_stuck_call(transfer: &InitTransferMessage) -> Contract {
+    let mut contract = contract();
+    let _ = fin_fast_message(&mut contract, "fast", transfer.clone());
+    set_env(DAO, NearToken::from_yoctonear(0), vec![]);
+    contract
+}
+
+#[test]
+fn resolve_fast_transfer_as_paid_lets_the_secure_prover_settle() {
+    let mut transfer = message_with_msg(1, 60);
+    transfer.fee.fee = U128(5);
+    let mut contract = contract_with_a_stuck_call(&transfer);
+
+    contract.resolve_fast_transfer(transfer.clone(), true);
+
+    // The fee that the callback did not pay.
+    let receipts = near_sdk::test_utils::get_created_receipts();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].receiver_id, account(TOKEN));
+
+    assert_eq!(paid_out(&contract), 60);
+    secure_settles(&mut contract, transfer);
+    assert_eq!(in_flight(&contract, "fast"), 0);
+}
+
+#[test]
+fn resolve_fast_transfer_as_not_paid_lets_the_secure_prover_pay() {
+    let transfer = message_with_msg(1, 60);
+    let mut contract = contract_with_a_stuck_call(&transfer);
+
+    // The nonce of the message does not matter.
+    contract.resolve_fast_transfer(message_with_msg(7, 60), false);
+
+    assert_eq!(paid_out(&contract), 0);
+    assert_eq!(in_flight(&contract, "fast"), 0);
+    assert_eq!(contract.get_unconfirmed_transfers_count(), 0);
+    assert_eq!(contract.get_fast_transfer_hash(id(1)), None);
+    secure_pays(&mut contract, transfer);
+    assert_eq!(paid_out(&contract), 60);
+}
+
+#[test]
+fn resolve_fast_transfer_as_not_paid_does_not_lock_an_untracked_token() {
+    let transfer = message_with_msg(1, 60);
+    let mut contract = contract();
+    let key = (ChainKind::Eth, account(TOKEN));
+    contract.locked_tokens.remove(&key);
+    let _ = fin_fast_message(&mut contract, "fast", transfer.clone());
+    set_env(DAO, NearToken::from_yoctonear(0), vec![]);
+
+    contract.resolve_fast_transfer(transfer, false);
+
+    assert_eq!(contract.locked_tokens.get(&key), None);
+}
+
+#[test]
+#[should_panic(expected = "ERR_FAST_TRANSFER_NOT_IN_PROGRESS")]
+fn resolve_fast_transfer_of_a_paid_transfer_panics() {
+    let mut contract = contract();
+    let _ = fin_fast(&mut contract, "fast", 1, 60);
+    set_env(DAO, NearToken::from_yoctonear(0), vec![]);
+    contract.resolve_fast_transfer(message(1, 60), false);
+}
+
+#[test]
+#[should_panic(expected = "ERR_FAST_TRANSFER_NOT_IN_PROGRESS")]
+fn resolve_fast_transfer_of_an_unknown_transfer_panics() {
+    let mut contract = contract_with_a_stuck_call(&message_with_msg(1, 60));
+    contract.resolve_fast_transfer(message_with_msg(1, 61), true);
+}
+
+#[test]
+#[should_panic(expected = "Insufficient permissions")]
+fn resolve_fast_transfer_needs_the_dao_role() {
+    let transfer = message_with_msg(1, 60);
+    let mut contract = contract_with_a_stuck_call(&transfer);
+    contract.acl_grant_role(Role::LimitReleaser.into(), account(RELAYER));
+    set_env(RELAYER, NearToken::from_yoctonear(0), vec![]);
+    contract.resolve_fast_transfer(transfer, true);
 }

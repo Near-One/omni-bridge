@@ -1411,16 +1411,11 @@ impl Contract {
         #[serializer(borsh)] storage_owner: &AccountId,
         #[serializer(borsh)] lock_actions: Vec<LockAction>,
     ) {
-        let transfer_id = transfer_message.get_transfer_id();
-
-        if !self.resolve_send_tokens(
-            transfer_message,
-            fee_recipient,
-            is_ft_transfer_call,
-            &lock_actions,
-        ) {
-            self.remove_fin_transfer(&transfer_id, storage_owner);
+        let refused = Self::is_refund_required(is_ft_transfer_call);
+        if refused {
+            self.remove_fin_transfer(&transfer_message.get_transfer_id(), storage_owner);
         }
+        self.resolve_send_tokens(transfer_message, fee_recipient, refused, &lock_actions);
     }
 
     #[access_control_any(roles(Role::DAO))]
@@ -1922,18 +1917,18 @@ impl Contract {
         }
     }
 
-    /// Handles the result of `send_tokens`: pays the fees, or reverts the locks if
-    /// the recipient refused the tokens. Returns whether the tokens were sent.
+    /// Handles the result of `send_tokens`: pays the fees, or burns the returned
+    /// tokens and reverts the locks if the recipient refused them.
     fn resolve_send_tokens(
         &mut self,
         transfer_message: TransferMessage,
         fee_recipient: &AccountId,
-        is_ft_transfer_call: bool,
+        refused: bool,
         lock_actions: &[LockAction],
-    ) -> bool {
+    ) {
         let token = self.get_token_id(&transfer_message.token);
 
-        if Self::is_refund_required(is_ft_transfer_call) {
+        if refused {
             self.burn_tokens_if_needed(
                 token.clone(),
                 U128(
@@ -1948,7 +1943,6 @@ impl Contract {
             env::log_str(
                 &OmniBridgeEvent::FailedFinTransferEvent { transfer_message }.to_log_string(),
             );
-            false
         } else {
             // Send fee to the fee recipient
             if transfer_message.fee.fee.0 > 0 {
@@ -1976,7 +1970,28 @@ impl Contract {
             }
 
             env::log_str(&OmniBridgeEvent::FinTransferEvent { transfer_message }.to_log_string());
-            true
+        }
+    }
+
+    /// Takes the next destination nonce, which is always 0 for NEAR.
+    fn build_transfer_message(&mut self, init_transfer: InitTransferMessage) -> TransferMessage {
+        let decimals = self
+            .token_decimals
+            .get(&init_transfer.token)
+            .near_expect(BridgeError::TokenDecimalsNotFound);
+
+        let destination_nonce =
+            self.get_next_destination_nonce(init_transfer.recipient.get_chain());
+        TransferMessage {
+            origin_nonce: init_transfer.origin_nonce,
+            token: init_transfer.token,
+            amount: Self::denormalize_amount(init_transfer.amount.0, decimals).into(),
+            recipient: init_transfer.recipient,
+            fee: Self::denormalize_fee(&init_transfer.fee, decimals),
+            sender: init_transfer.sender,
+            msg: init_transfer.msg,
+            destination_nonce,
+            origin_transfer_id: None,
         }
     }
 
@@ -1989,24 +2004,8 @@ impl Contract {
         predecessor_account_id: AccountId,
         fast_content_hash: Option<CryptoHash>,
     ) -> PromiseOrValue<Nonce> {
-        let decimals = self
-            .token_decimals
-            .get(&init_transfer.token)
-            .near_expect(BridgeError::TokenDecimalsNotFound);
-
-        let destination_nonce =
-            self.get_next_destination_nonce(init_transfer.recipient.get_chain());
-        let transfer_message = TransferMessage {
-            origin_nonce: init_transfer.origin_nonce,
-            token: init_transfer.token,
-            amount: Self::denormalize_amount(init_transfer.amount.0, decimals).into(),
-            recipient: init_transfer.recipient,
-            fee: Self::denormalize_fee(&init_transfer.fee, decimals),
-            sender: init_transfer.sender,
-            msg: init_transfer.msg,
-            destination_nonce,
-            origin_transfer_id: None,
-        };
+        let transfer_message = self.build_transfer_message(init_transfer);
+        let destination_nonce = transfer_message.destination_nonce;
 
         if let OmniAddress::Near(recipient) = transfer_message.recipient.clone() {
             self.process_fin_transfer_to_near(

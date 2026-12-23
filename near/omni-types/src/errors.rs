@@ -20,6 +20,8 @@ pub enum BridgeError {
     FastProversLimitsDecrease,
     FastTransferAlreadyPaid,
     FastTransferInProgress,
+    FastTransferMsgTooLong,
+    FastTransferNotInProgress,
     FastTransferRecipientNotNear,
     FastTransferSameContentUnconfirmed,
     FastTransfersPaused,

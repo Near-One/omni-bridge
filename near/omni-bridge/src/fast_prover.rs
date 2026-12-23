@@ -41,6 +41,11 @@ use crate::{
 
 const DEFAULT_UNCONFIRMED_TRANSFERS_LIMIT: u64 = 100;
 
+/// In bytes. The callback of the payout logs `msg`, up to 6 times longer in JSON,
+/// and must not exceed the log limit of a receipt (16 KiB): if it fails, the
+/// advance stays in progress.
+const MAX_FAST_TRANSFER_MSG_LEN: usize = 1024;
+
 /// Prices: USD per smallest unit of the token on its own chain × 10^30.
 /// USD values: USD × 10^6. So `usd = amount * price / 10^24`.
 const PRICE_SCALE: u128 = 1_000_000_000_000_000_000_000_000;
@@ -54,6 +59,10 @@ const FAST_TRANSFER_ID_OVERHEAD_BYTES: u64 = 40 + 1;
 #[near(serializers = [borsh, json])]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FastProverConfig {
+    /// Must check that the event is in the source chain at the time of the call.
+    /// If it accepts a proof made before a reorg (e.g. a signed message that never
+    /// expires), a transfer that the secure prover already paid under a new nonce
+    /// can be paid again under the old one.
     pub account_id: AccountId,
     /// Max USD of unconfirmed transfers through this prover and all the fast
     /// provers before it, this transfer included.
@@ -191,6 +200,10 @@ impl Contract {
             matches!(transfer.recipient, OmniAddress::Near(_)),
             BridgeError::FastTransferRecipientNotNear.as_ref()
         );
+        require!(
+            transfer.msg.len() <= MAX_FAST_TRANSFER_MSG_LEN,
+            BridgeError::FastTransferMsgTooLong.as_ref()
+        );
 
         let content_hash = content_hash(&transfer);
         let storage_cost = self.open_advance(
@@ -226,26 +239,63 @@ impl Contract {
         #[serializer(borsh)] lock_actions: Vec<LockAction>,
         #[serializer(borsh)] content_hash: CryptoHash,
     ) {
-        let transfer_id = transfer_message.get_transfer_id();
-
-        if self.resolve_send_tokens(
+        self.finish_fast_payout(
             transfer_message,
             fee_recipient,
-            is_ft_transfer_call,
+            Self::is_refund_required(is_ft_transfer_call),
             &lock_actions,
-        ) {
-            if let Some(mut unconfirmed) =
-                self.fast_provers.unconfirmed_transfers.get(&content_hash)
-            {
-                unconfirmed.paid = true;
-                self.fast_provers
-                    .unconfirmed_transfers
-                    .insert(&content_hash, &unconfirmed);
-            }
-        } else {
-            self.remove_advance(&content_hash);
-            self.remove_fast_transfer_id(&transfer_id);
+            &content_hash,
+        );
+    }
+
+    /// Finishes a fast payout whose `fast_transfer_send_tokens_callback` failed,
+    /// so that the secure prover can finalise the transfer. `transfer` is the
+    /// message the fast prover saw, its nonce does not matter.
+    ///
+    /// `paid` must be what happened on chain: whether the recipient kept the
+    /// tokens. A wrong `false` lets the transfer be paid twice, a wrong `true`
+    /// leaves the recipient without the tokens.
+    #[access_control_any(roles(Role::DAO))]
+    pub fn resolve_fast_transfer(&mut self, transfer: InitTransferMessage, paid: bool) {
+        let content_hash = content_hash(&transfer);
+        let unconfirmed = self
+            .fast_provers
+            .unconfirmed_transfers
+            .get(&content_hash)
+            .near_expect(BridgeError::FastTransferNotInProgress);
+        require!(
+            !unconfirmed.paid,
+            BridgeError::FastTransferNotInProgress.as_ref()
+        );
+
+        let transfer_message = self.build_transfer_message(InitTransferMessage {
+            origin_nonce: unconfirmed.transfer_id.origin_nonce,
+            ..transfer
+        });
+
+        // The payout unlocked the tokens if they are tracked.
+        let chain_kind = transfer_message.get_origin_chain();
+        let token_id = self.get_token_id(&transfer_message.token);
+        let mut lock_actions = vec![];
+        if self
+            .get_locked_tokens(chain_kind, token_id.clone())
+            .is_some()
+        {
+            lock_actions.push(LockAction::Unlocked {
+                chain_kind,
+                token_id,
+                amount: transfer_message.amount.0,
+            });
         }
+
+        // The relayer of the payout is both its storage owner and fee recipient.
+        self.finish_fast_payout(
+            transfer_message,
+            &unconfirmed.storage_owner,
+            !paid,
+            &lock_actions,
+            &content_hash,
+        );
     }
 
     /// Stops fast payouts from the given chains, or from all chains that have
@@ -352,7 +402,8 @@ impl Contract {
 
     /// For the relayer: the first fast prover of `chain_kind` whose limits
     /// the transfer fits now, or `None` for the secure prover, also if fast
-    /// transfers are paused. Only transfers to NEAR can use it.
+    /// transfers are paused. Only transfers to NEAR with a `msg` of at most
+    /// `MAX_FAST_TRANSFER_MSG_LEN` bytes can use it.
     #[allow(clippy::needless_pass_by_value)]
     pub fn get_fast_prover(
         &self,
@@ -635,6 +686,31 @@ impl Contract {
             storage.available = storage.available.saturating_add(refund);
             self.accounts_balances.insert(storage_owner, &storage);
         }
+    }
+
+    /// The outcome of a fast payout is known. If the recipient refused the tokens,
+    /// there is no advance any more.
+    fn finish_fast_payout(
+        &mut self,
+        transfer_message: TransferMessage,
+        fee_recipient: &AccountId,
+        refused: bool,
+        lock_actions: &[LockAction],
+        content_hash: &CryptoHash,
+    ) {
+        if refused {
+            self.remove_advance(content_hash);
+            self.remove_fast_transfer_id(&transfer_message.get_transfer_id());
+        } else if let Some(mut unconfirmed) =
+            self.fast_provers.unconfirmed_transfers.get(content_hash)
+        {
+            unconfirmed.paid = true;
+            self.fast_provers
+                .unconfirmed_transfers
+                .insert(content_hash, &unconfirmed);
+        }
+
+        self.resolve_send_tokens(transfer_message, fee_recipient, refused, lock_actions);
     }
 
     fn assert_fast_transfers_not_paused(&self, chain_kind: ChainKind) {
