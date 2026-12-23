@@ -28,7 +28,6 @@ const PAUSER: &str = "pauser.testnet";
 const RECIPIENT: &str = "alice.testnet";
 const TOKEN: &str = "token.testnet";
 const LOCKED: u128 = 1_000_000;
-const PRICE_ONE: u128 = 1_000_000_000_000_000_000_000_000;
 
 /// Building the VM config is slow, and every `set_env` needs one. `Any`, because
 /// near-sdk does not export its type.
@@ -67,7 +66,7 @@ fn factory() -> OmniAddress {
     OmniAddress::Eth(EvmAddress::from_str("0x1234567890123456789012345678901234567890").unwrap())
 }
 
-/// The limit is 100 USD units, and the token costs 1.
+/// The fast limit of the token is 100.
 fn contract() -> Contract {
     set_env(DAO, vec![]);
     let mut contract = Contract::new(account("mpc.testnet"), account("wnear.testnet"));
@@ -84,8 +83,7 @@ fn contract() -> Contract {
         .insert(&(ChainKind::Eth, account(TOKEN)), &LOCKED);
     contract.acl_grant_role(Role::FastTransferPauser.into(), account(PAUSER));
     contract.set_fast_prover(ChainKind::Eth, account("fast.testnet"));
-    contract.set_fast_limit(U128(100));
-    contract.set_fast_price(token(), Some(U128(PRICE_ONE)));
+    contract.set_fast_limit(token(), U128(100));
     set_env(RELAYER, vec![]);
     contract.storage_deposit(None);
     contract
@@ -205,7 +203,7 @@ fn finish(contract: &mut Contract, is_fast: bool, message: &InitTransferMessage,
 }
 
 fn used(contract: &Contract) -> u128 {
-    contract.get_fast_limit().1 .0
+    contract.get_fast_limit(&token()).used.0
 }
 
 /// Everything paid out so far: each payout unlocks its amount.
@@ -285,31 +283,31 @@ fn fast_payouts_are_limited() {
 
 #[test]
 #[should_panic(expected = "ERR_FAST_LIMIT_EXCEEDED")]
-fn native_fee_uses_the_same_limit() {
+fn native_fee_has_its_own_limit() {
     let mut contract = contract();
     set_env(DAO, vec![]);
     let native_token = get_native_token_address(ChainKind::Eth).unwrap();
-    contract.set_fast_price(native_token, Some(U128(2 * PRICE_ONE)));
+    contract.set_fast_limit(native_token, U128(5));
     let mut message = message(1, 60);
-    message.fee.native_fee = U128(21);
+    message.fee.native_fee = U128(6);
     fast(&mut contract, &message);
 }
 
 #[test]
-#[should_panic(expected = "ERR_FAST_PRICE_NOT_SET")]
-fn token_without_a_price_is_not_paid_fast() {
+#[should_panic(expected = "ERR_FAST_LIMIT_EXCEEDED")]
+fn token_without_a_limit_is_not_paid_fast() {
     let mut contract = contract();
-    set_env(DAO, vec![]);
-    contract.set_fast_price(token(), None);
-    fast(&mut contract, &message(1, 60));
+    contract.fast_provers.limits.remove(&token());
+    fast(&mut contract, &message(1, 1));
 }
 
 #[test]
-fn price_change_does_not_affect_open_advances() {
+fn limit_change_keeps_what_is_used() {
     let mut contract = contract();
     fast(&mut contract, &message(1, 60));
     set_env(DAO, vec![]);
-    contract.set_fast_price(token(), Some(U128(3 * PRICE_ONE)));
+    contract.set_fast_limit(token(), U128(10));
+    assert_eq!(used(&contract), 60);
     secure(&mut contract, &message(1, 60));
     assert_eq!(used(&contract), 0);
 }

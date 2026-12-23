@@ -1,7 +1,7 @@
 //! A chain may have a fast prover, with a weaker finality than its secure prover
 //! (`Contract::provers`). A payout through it is an advance: the secure prover must
-//! still confirm the deposit. One USD limit bounds all the advances that are not
-//! confirmed, on all chains: this is the most that the bridge can lose.
+//! still confirm the deposit. Each token has a limit on the advances that are not
+//! confirmed, so the most that the bridge can lose is the sum of the limits.
 //!
 //! A reorg may give the same deposit another nonce, so an advance is recorded by the
 //! content of the transfer without the nonce. It also holds the nonce that the fast
@@ -32,15 +32,13 @@ use crate::{
     NO_DEPOSIT, VERIFY_PROOF_GAS,
 };
 
-/// `usd = amount * price / PRICE_SCALE`, where `usd` is USD * 10^6 and `amount` is
-/// in the smallest units of the token on NEAR.
-const PRICE_SCALE: u128 = 1_000_000_000_000_000_000_000_000;
-
-#[near(serializers = [borsh])]
-pub struct Advance {
-    /// The nonce that the fast prover saw, held by this advance.
-    pub transfer_id: TransferId,
-    pub usd: u128,
+/// In the smallest units of the token on NEAR.
+#[near(serializers = [borsh, json])]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FastLimit {
+    pub limit: U128,
+    /// The sum of the open advances.
+    pub used: U128,
 }
 
 #[near(serializers = [borsh])]
@@ -48,22 +46,18 @@ pub struct FastProvers {
     /// A fast prover must check that the event is in the source chain at the time
     /// of the call: a proof from before a reorg must not pass.
     pub provers: LookupMap<ChainKind, AccountId>,
-    /// By the token on its origin chain. A token without a price has no fast path.
-    pub prices: LookupMap<OmniAddress, u128>,
-    pub usd_limit: u128,
-    /// The sum of the open advances.
-    pub usd_used: u128,
-    /// Open advances by content hash.
-    pub advances: UnorderedMap<CryptoHash, Advance>,
+    /// By the address of the token on the source chain. A token without a limit has no
+    /// fast path.
+    pub limits: LookupMap<OmniAddress, FastLimit>,
+    /// Open advances by content hash, with the nonce that each one holds.
+    pub advances: UnorderedMap<CryptoHash, TransferId>,
 }
 
 impl FastProvers {
     pub(crate) fn new() -> Self {
         Self {
             provers: LookupMap::new(StorageKey::FastProvers),
-            prices: LookupMap::new(StorageKey::FastPrices),
-            usd_limit: 0,
-            usd_used: 0,
+            limits: LookupMap::new(StorageKey::FastLimits),
             advances: UnorderedMap::new(StorageKey::FastAdvances),
         }
     }
@@ -133,24 +127,23 @@ impl Contract {
             )
         };
 
-        let usd = self.usd_value(&message);
-        self.fast_provers.usd_used = self.fast_provers.usd_used.saturating_add(usd);
-        require!(
-            self.fast_provers.usd_used <= self.fast_provers.usd_limit,
-            BridgeError::FastLimitExceeded.as_ref()
-        );
-        let advance = Advance {
-            transfer_id: message.get_transfer_id(),
-            usd,
-        };
         // Another deposit with the same content, or this one after a reorg.
         require!(
             self.fast_provers
                 .advances
-                .insert(&content_hash(&message), &advance)
+                .insert(&content_hash(&message), &message.get_transfer_id())
                 .is_none(),
             BridgeError::FastTransferNotConfirmed.as_ref()
         );
+        for (token, amount) in amounts(&message) {
+            let mut limit = self.fast_provers.limits.get(&token).unwrap_or_default();
+            limit.used.0 = limit.used.0.saturating_add(amount);
+            require!(
+                limit.used.0 <= limit.limit.0,
+                BridgeError::FastLimitExceeded.as_ref()
+            );
+            self.fast_provers.limits.insert(&token, &limit);
+        }
 
         self.process_fin_transfer_to_near(
             recipient,
@@ -179,12 +172,9 @@ impl Contract {
         let event = if refused {
             // If the advance is closed already, the nonce is not ours to free.
             let id = transfer_message.get_transfer_id();
-            let hash = content_hash(&transfer_message);
-            if let Some(advance) = self.fast_provers.advances.get(&hash) {
-                if advance.transfer_id == id {
-                    self.close_advance(&hash, &advance);
-                    self.remove_fin_transfer(&id, storage_owner);
-                }
+            if self.get_advance(&transfer_message) == Some(id) {
+                self.close_advance(&transfer_message);
+                self.remove_fin_transfer(&id, storage_owner);
             }
             OmniBridgeEvent::FailedFinTransferEvent { transfer_message }
         } else {
@@ -205,41 +195,26 @@ impl Contract {
     }
 
     #[access_control_any(roles(Role::DAO))]
-    pub fn set_fast_limit(&mut self, usd_limit: U128) {
-        self.fast_provers.usd_limit = usd_limit.0;
-    }
-
-    /// Without a price the token has no fast path. A price that is too low makes the
-    /// limit weaker, so it is better to set it with a margin.
-    #[access_control_any(roles(Role::DAO))]
-    pub fn set_fast_price(&mut self, token: OmniAddress, price: Option<U128>) {
-        match price {
-            Some(price) => self.fast_provers.prices.insert(&token, &price.0),
-            None => self.fast_provers.prices.remove(&token),
-        };
+    pub fn set_fast_limit(&mut self, token: OmniAddress, limit: U128) {
+        let used = self.get_fast_limit(&token).used;
+        self.fast_provers
+            .limits
+            .insert(&token, &FastLimit { limit, used });
     }
 
     pub fn get_fast_prover(&self, chain_kind: ChainKind) -> Option<AccountId> {
         self.fast_provers.provers.get(&chain_kind)
     }
 
-    /// The USD limit and how much of it is used.
-    pub fn get_fast_limit(&self) -> (U128, U128) {
-        (
-            self.fast_provers.usd_limit.into(),
-            self.fast_provers.usd_used.into(),
-        )
-    }
-
-    pub fn get_fast_price(&self, token: &OmniAddress) -> Option<U128> {
-        self.fast_provers.prices.get(token).map(U128)
+    pub fn get_fast_limit(&self, token: &OmniAddress) -> FastLimit {
+        self.fast_provers.limits.get(token).unwrap_or_default()
     }
 
     /// The nonces that the open advances hold: these transfers need `fin_transfer`.
     pub fn get_fast_advances(&self, from_index: u64, limit: u64) -> Vec<TransferId> {
-        let advances = self.fast_provers.advances.values_as_vector();
-        (from_index..advances.len().min(from_index.saturating_add(limit)))
-            .filter_map(|index| Some(advances.get(index)?.transfer_id))
+        let ids = self.fast_provers.advances.values_as_vector();
+        (from_index..ids.len().min(from_index.saturating_add(limit)))
+            .filter_map(|index| ids.get(index))
             .collect()
     }
 }
@@ -248,49 +223,48 @@ impl Contract {
     /// Called with a transfer proven by the secure prover. Returns whether it was
     /// already paid through the fast prover: then its nonce is finalised now.
     pub(crate) fn confirm_advance(&mut self, message: &TransferMessage) -> bool {
-        let hash = content_hash(message);
-        let Some(advance) = self.fast_provers.advances.get(&hash) else {
+        let Some(held_id) = self.get_advance(message) else {
             return false;
         };
 
         let id = message.get_transfer_id();
-        if id != advance.transfer_id {
+        if id != held_id {
             // Panics if the nonce is used, also by another advance.
             self.add_fin_transfer(&id);
-            self.finalised_transfers.remove(&advance.transfer_id);
+            self.finalised_transfers.remove(&held_id);
         }
-        self.close_advance(&hash, &advance);
+        self.close_advance(message);
         true
     }
 
-    fn close_advance(&mut self, hash: &CryptoHash, advance: &Advance) {
-        self.fast_provers.advances.remove(hash);
-        self.fast_provers.usd_used = self.fast_provers.usd_used.saturating_sub(advance.usd);
+    fn get_advance(&self, message: &TransferMessage) -> Option<TransferId> {
+        self.fast_provers.advances.get(&content_hash(message))
     }
 
-    /// Of all that the bridge pays out: the amount, which includes the token fee, and
-    /// the native fee. Rounded up, and an overflow exceeds any limit.
-    fn usd_value(&self, message: &TransferMessage) -> u128 {
-        let usd = |token: &OmniAddress, amount: u128| {
-            let price = self.fast_provers.prices.get(token);
-            amount
-                .checked_mul(price.near_expect(BridgeError::FastPriceNotSet))
-                .map_or(u128::MAX, |usd| usd.div_ceil(PRICE_SCALE))
-        };
-
-        let mut total = usd(&message.token, message.amount.0);
-        if message.fee.native_fee.0 > 0 {
-            let native_token = get_native_token_address(message.get_origin_chain())
-                .near_expect(BridgeError::FailedToGetNativeTokenAddress);
-            total = total.saturating_add(usd(&native_token, message.fee.native_fee.0));
+    fn close_advance(&mut self, message: &TransferMessage) {
+        self.fast_provers.advances.remove(&content_hash(message));
+        for (token, amount) in amounts(message) {
+            let mut limit = self.get_fast_limit(&token);
+            limit.used.0 = limit.used.0.saturating_sub(amount);
+            self.fast_provers.limits.insert(&token, &limit);
         }
-        total
     }
 
     fn fast_prover(&self, chain_kind: ChainKind) -> AccountId {
         self.get_fast_prover(chain_kind)
             .near_expect(BridgeError::FastProverNotSet)
     }
+}
+
+/// What the bridge pays out. The amount includes the token fee.
+fn amounts(message: &TransferMessage) -> Vec<(OmniAddress, u128)> {
+    let mut amounts = vec![(message.token.clone(), message.amount.0)];
+    if message.fee.native_fee.0 > 0 {
+        let native_token = get_native_token_address(message.get_origin_chain())
+            .near_expect(BridgeError::FailedToGetNativeTokenAddress);
+        amounts.push((native_token, message.fee.native_fee.0));
+    }
+    amounts
 }
 
 /// Everything but the nonces. Not unique: it only matches an advance with a deposit.

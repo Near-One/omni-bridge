@@ -103,7 +103,7 @@ enum StorageKey {
     DeployedTokensV2,
     _Relayers,
     FastProvers,
-    FastPrices,
+    FastLimits,
     FastAdvances,
 }
 

@@ -14,7 +14,6 @@ pub enum BridgeError {
     FailedToGetTokenAddress,
     FailedToGetNativeTokenAddress,
     FastLimitExceeded,
-    FastPriceNotSet,
     FastProverNotSet,
     FastTransferNotConfirmed,
     FastTransferRecipientNotNear,
