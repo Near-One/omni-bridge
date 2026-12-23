@@ -6,7 +6,6 @@ use near_plugins::{
     Upgradable,
 };
 
-use fast_prover::FastProvers;
 use near_sdk::borsh::{self, BorshDeserialize, BorshSerialize};
 use near_sdk::collections::{LookupMap, LookupSet, UnorderedMap};
 use near_sdk::json_types::{Base64VecU8, U128};
@@ -104,10 +103,8 @@ enum StorageKey {
     DeployedTokensV2,
     _Relayers,
     FastProvers,
-    TokenPrices,
-    FastInFlightUsd,
-    UnconfirmedTransfers,
-    FastTransferIds,
+    FastPrices,
+    FastAdvances,
 }
 
 #[derive(AccessControlRole, Deserialize, Serialize, Copy, Clone)]
@@ -128,8 +125,6 @@ pub enum Role {
     RelayerManager,
     UnpauseManager,
     TokenDeployer,
-    PriceOperator,
-    LimitReleaser,
     FastTransferPauser,
 }
 
@@ -251,7 +246,7 @@ pub struct Contract {
     pub utxo_chain_connectors: HashMap<ChainKind, UTXOChainConfig>,
     pub migrated_tokens: LookupMap<AccountId, AccountId>,
     pub locked_tokens: LookupMap<(ChainKind, AccountId), u128>,
-    pub fast_provers: FastProvers,
+    pub fast_provers: fast_prover::FastProvers,
 }
 
 #[trusted_relayer(
@@ -316,7 +311,7 @@ impl Contract {
             utxo_chain_connectors: HashMap::new(),
             migrated_tokens: LookupMap::new(StorageKey::MigratedTokens),
             locked_tokens: LookupMap::new(StorageKey::LockedTokens),
-            fast_provers: FastProvers::new(),
+            fast_provers: fast_prover::FastProvers::new(),
         };
 
         contract.acl_init_super_admin(near_sdk::env::predecessor_account_id());
@@ -687,35 +682,28 @@ impl Contract {
             .validate_chain(chain_kind, self.factories.get(&chain_kind).as_ref())
             .unwrap_or_else(|err| env::panic_str(err.to_string().as_str()));
 
-        // Already paid through a fast prover, maybe under another nonce: only
-        // finalise the id. A finalised id panics here and settles nothing.
-        if self.settle_advance(&init_transfer) {
-            self.close_fast_transfer_id(&init_transfer);
-            let required_balance =
-                self.add_fin_transfer(&fast_prover::transfer_id_of(&init_transfer));
-            self.update_storage_balance(
-                predecessor_account_id,
-                required_balance,
-                env::attached_deposit(),
-            );
-            env::log_str(
-                &OmniBridgeEvent::FinTransferEvent {
-                    transfer_message: self.build_transfer_message(init_transfer),
-                }
-                .to_log_string(),
-            );
+        let transfer_message = self.build_transfer_message(init_transfer);
+        let destination_nonce = transfer_message.destination_nonce;
+
+        if self.confirm_advance(&transfer_message) {
+            Self::refund(predecessor_account_id, env::attached_deposit());
+            env::log_str(&OmniBridgeEvent::FinTransferEvent { transfer_message }.to_log_string());
             return PromiseOrValue::Value(0);
         }
 
-        self.assert_no_fast_transfer_conflict(&fast_prover::transfer_id_of(&init_transfer));
-        self.close_fast_transfer_id(&init_transfer);
-
-        self.finalise_init_transfer(
-            init_transfer,
-            storage_deposit_actions,
-            predecessor_account_id,
-            None,
-        )
+        if let OmniAddress::Near(recipient) = transfer_message.recipient.clone() {
+            self.process_fin_transfer_to_near(
+                recipient,
+                &predecessor_account_id,
+                transfer_message,
+                storage_deposit_actions,
+                false,
+            )
+            .into()
+        } else {
+            self.process_fin_transfer_to_other_chain(predecessor_account_id, transfer_message);
+            PromiseOrValue::Value(destination_nonce)
+        }
     }
 
     #[access_control_any(roles(Role::DAO))]
@@ -1420,12 +1408,10 @@ impl Contract {
         #[serializer(borsh)] lock_actions: Vec<LockAction>,
     ) {
         let refused = Self::is_refund_required(is_ft_transfer_call);
-        if refused {
-            self.remove_fin_transfer(&transfer_message.get_transfer_id(), storage_owner);
-        }
         self.resolve_send_tokens(&transfer_message, fee_recipient, refused, &lock_actions);
 
         let event = if refused {
+            self.remove_fin_transfer(&transfer_message.get_transfer_id(), storage_owner);
             OmniBridgeEvent::FailedFinTransferEvent { transfer_message }
         } else {
             OmniBridgeEvent::FinTransferEvent { transfer_message }
@@ -1551,8 +1537,6 @@ impl Contract {
         U128(0)
     }
 
-    /// `fast_content_hash` is set for a payout through a fast prover. It does not
-    /// finalise the transfer id, the advance is recorded by the caller.
     #[allow(clippy::too_many_lines, clippy::ptr_arg)]
     fn process_fin_transfer_to_near(
         &mut self,
@@ -1560,13 +1544,9 @@ impl Contract {
         predecessor_account_id: &AccountId,
         transfer_message: TransferMessage,
         storage_deposit_actions: &Vec<StorageDepositAction>,
-        fast_content_hash: Option<CryptoHash>,
+        is_fast: bool,
     ) -> Promise {
-        let mut required_balance = if fast_content_hash.is_some() {
-            NO_DEPOSIT
-        } else {
-            self.add_fin_transfer(&transfer_message.get_transfer_id())
-        };
+        let mut required_balance = self.add_fin_transfer(&transfer_message.get_transfer_id());
 
         let token = self.get_token_id(&transfer_message.token);
 
@@ -1645,13 +1625,13 @@ impl Contract {
         .then({
             let callback =
                 Self::ext(env::current_account_id()).with_static_gas(SEND_TOKENS_CALLBACK_GAS);
-            if let Some(content_hash) = fast_content_hash {
+            if is_fast {
                 callback.fast_transfer_send_tokens_callback(
                     transfer_message,
                     &fee_recipient,
                     !msg.is_empty(),
-                    lock_actions,
-                    content_hash,
+                    predecessor_account_id,
+                    &lock_actions,
                 )
             } else {
                 callback.fin_transfer_send_tokens_callback(
@@ -2001,33 +1981,6 @@ impl Contract {
             msg: init_transfer.msg,
             destination_nonce,
             origin_transfer_id: None,
-        }
-    }
-
-    /// Finalises a proven and chain-checked `InitTransfer`. With
-    /// `fast_content_hash` it is a fast payout: see `process_fin_transfer_to_near`.
-    fn finalise_init_transfer(
-        &mut self,
-        init_transfer: InitTransferMessage,
-        storage_deposit_actions: &Vec<StorageDepositAction>,
-        predecessor_account_id: AccountId,
-        fast_content_hash: Option<CryptoHash>,
-    ) -> PromiseOrValue<Nonce> {
-        let transfer_message = self.build_transfer_message(init_transfer);
-        let destination_nonce = transfer_message.destination_nonce;
-
-        if let OmniAddress::Near(recipient) = transfer_message.recipient.clone() {
-            self.process_fin_transfer_to_near(
-                recipient,
-                &predecessor_account_id,
-                transfer_message,
-                storage_deposit_actions,
-                fast_content_hash,
-            )
-            .into()
-        } else {
-            self.process_fin_transfer_to_other_chain(predecessor_account_id, transfer_message);
-            PromiseOrValue::Value(destination_nonce)
         }
     }
 

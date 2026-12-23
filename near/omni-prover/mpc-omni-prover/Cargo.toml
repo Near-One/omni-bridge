@@ -31,7 +31,6 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 near-sdk.workspace = true
-near-plugins.workspace = true
 borsh.workspace = true
 omni-types.workspace = true
 omni-utils.workspace = true
@@ -41,6 +40,3 @@ near-mpc-sdk.workspace = true
 
 serde_json = "1"
 getrandom = { version = "0.2", features = ["custom"] }
-
-[dev-dependencies]
-near-sdk = { workspace = true, features = ["unit-testing"] }
