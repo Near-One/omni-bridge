@@ -27,6 +27,7 @@ const RELAYER: &str = "relayer.testnet";
 const FACTORY: &str = "0x1234567890123456789012345678901234567890";
 const TOKEN: &str = "ft_contract.testnet";
 const RECIPIENT: &str = "alice.testnet";
+const PAUSER: &str = "pauser.testnet";
 const LOCKED: u128 = 1_000_000;
 /// The USD value equals the amount.
 const PRICE_ONE_TO_ONE: u128 = 1_000_000_000_000_000_000_000_000;
@@ -693,4 +694,106 @@ fn fin_transfer_fast_is_paused_with_fin_transfer() {
         },
         account("fast"),
     );
+}
+
+/// Pauses as an account that only has the `FastTransferPauser` role.
+fn pause_fast(contract: &mut Contract, chain_kinds: Option<Vec<ChainKind>>) {
+    set_env(DAO, NearToken::from_yoctonear(0), vec![]);
+    contract.acl_grant_role(Role::FastTransferPauser.into(), account(PAUSER));
+    set_env(PAUSER, NearToken::from_yoctonear(0), vec![]);
+    contract.pause_fast_transfers(chain_kinds);
+}
+
+#[test]
+#[should_panic(expected = "ERR_FAST_TRANSFERS_PAUSED")]
+fn paused_fast_transfers_reject_new_transfers() {
+    let mut contract = contract();
+    set_env(DAO, NearToken::from_yoctonear(0), vec![]);
+    contract.acl_grant_role(Role::UnrestrictedRelayer.into(), account(RELAYER));
+    pause_fast(&mut contract, Some(vec![ChainKind::Eth]));
+
+    set_env(RELAYER, NearToken::from_near(1), vec![]);
+    let _ = contract.fin_transfer_fast(
+        FinTransferArgs {
+            chain_kind: ChainKind::Eth,
+            storage_deposit_actions: vec![],
+            prover_args: vec![],
+        },
+        account("fast"),
+    );
+}
+
+#[test]
+#[should_panic(expected = "ERR_FAST_TRANSFERS_PAUSED")]
+fn paused_fast_transfers_stop_a_transfer_being_verified() {
+    let mut contract = contract();
+    pause_fast(&mut contract, Some(vec![ChainKind::Eth]));
+    let _ = fin_fast(&mut contract, "fast", 1, 60);
+}
+
+#[test]
+fn secure_prover_works_while_fast_transfers_are_paused() {
+    let mut contract = contract();
+    let _ = fin_fast(&mut contract, "fast", 1, 60);
+    let transfer = message_with_msg(2, 30);
+    let _ = fin_fast_message(&mut contract, "fast", transfer.clone());
+    pause_fast(&mut contract, None);
+
+    // The result of a call that has already started is still recorded.
+    resolve_fast_call(&mut contract, &transfer, 30);
+    secure_settles(&mut contract, transfer);
+    secure_settles(&mut contract, message(1, 60));
+    secure_pays(&mut contract, message(3, 70));
+    assert_eq!(in_flight(&contract, "fast"), 0);
+}
+
+#[test]
+fn pause_fast_transfers_is_per_chain_and_dao_unpauses() {
+    let mut contract = contract();
+    set_env(DAO, NearToken::from_yoctonear(0), vec![]);
+    contract.set_fast_provers(ChainKind::Base, vec![prover("fast", 100)]);
+    let fast_prover = |contract: &Contract, chain_kind| {
+        contract.get_fast_prover(chain_kind, token(), U128(1), U128(0))
+    };
+
+    pause_fast(&mut contract, Some(vec![ChainKind::Eth]));
+    assert_eq!(fast_prover(&contract, ChainKind::Eth), None);
+    assert_eq!(
+        fast_prover(&contract, ChainKind::Base),
+        Some(account("fast"))
+    );
+
+    // Without a list: all chains with fast provers.
+    pause_fast(&mut contract, None);
+    assert_eq!(
+        contract.get_paused_fast_transfer_chains(),
+        vec![ChainKind::Eth, ChainKind::Base]
+    );
+
+    set_env(DAO, NearToken::from_yoctonear(0), vec![]);
+    contract.unpause_fast_transfers(Some(vec![ChainKind::Eth]));
+    assert_eq!(
+        fast_prover(&contract, ChainKind::Eth),
+        Some(account("fast"))
+    );
+    assert_eq!(fast_prover(&contract, ChainKind::Base), None);
+
+    contract.unpause_fast_transfers(None);
+    assert!(contract.get_paused_fast_transfer_chains().is_empty());
+}
+
+#[test]
+#[should_panic(expected = "Insufficient permissions")]
+fn pause_fast_transfers_needs_a_role() {
+    let mut contract = contract();
+    set_env(RELAYER, NearToken::from_yoctonear(0), vec![]);
+    contract.pause_fast_transfers(None);
+}
+
+#[test]
+#[should_panic(expected = "Insufficient permissions")]
+fn fast_transfer_pauser_cannot_unpause() {
+    let mut contract = contract();
+    pause_fast(&mut contract, None);
+    contract.unpause_fast_transfers(None);
 }

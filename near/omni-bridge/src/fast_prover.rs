@@ -17,6 +17,8 @@
 //! Only transfers to NEAR: for other chains `pending_transfers` is keyed by the
 //! nonce too.
 
+use std::collections::BTreeSet;
+
 use near_plugins::{access_control_any, pause, AccessControllable, Pausable};
 use near_sdk::collections::{LookupMap, UnorderedMap};
 use near_sdk::json_types::{Base58CryptoHash, U128};
@@ -95,6 +97,8 @@ pub struct FastProvers {
     /// So that a fast prover pays each id at most once. Removed when the id is
     /// finalised.
     pub fast_transfer_ids: LookupMap<TransferId, FastTransferId>,
+    /// Chains whose transfers go through the secure prover only.
+    pub paused_chains: BTreeSet<ChainKind>,
 }
 
 impl FastProvers {
@@ -105,6 +109,7 @@ impl FastProvers {
             in_flight_usd: LookupMap::new(StorageKey::FastInFlightUsd),
             unconfirmed_transfers: UnorderedMap::new(StorageKey::UnconfirmedTransfers),
             fast_transfer_ids: LookupMap::new(StorageKey::FastTransferIds),
+            paused_chains: BTreeSet::new(),
         }
     }
 }
@@ -116,7 +121,7 @@ impl Contract {
     /// transfer becomes finalised only by the usual `fin_transfer`. The relayer
     /// pays for the storage of the advance from its storage balance
     /// (see `required_balance_for_fast_transfer`). Paused together with
-    /// `fin_transfer`.
+    /// `fin_transfer`, or alone by `pause_fast_transfers`.
     #[payable]
     #[trusted_relayer]
     #[pause(name = "fin_transfer", except(roles(Role::DAO)))]
@@ -129,6 +134,7 @@ impl Contract {
             args.storage_deposit_actions.len() <= 3,
             BridgeError::InvalidStorageAccountsLen.as_ref()
         );
+        self.assert_fast_transfers_not_paused(args.chain_kind);
         require!(
             self.fast_prover_index(args.chain_kind, &prover_account_id)
                 .is_some(),
@@ -170,6 +176,9 @@ impl Contract {
         #[serializer(borsh)] chain_kind: ChainKind,
         #[serializer(borsh)] prover_account_id: AccountId,
     ) -> PromiseOrValue<Nonce> {
+        // Again, to stop the transfers whose proof was being verified.
+        self.assert_fast_transfers_not_paused(chain_kind);
+
         let Ok(ProverResult::InitTransfer(transfer)) = Self::decode_prover_result(0) else {
             env::panic_str(BridgeError::InvalidProofMessage.to_string().as_str())
         };
@@ -207,6 +216,7 @@ impl Contract {
 
     /// `fin_transfer_send_tokens_callback` of a fast payout. If the recipient
     /// refused the tokens, there is no advance any more.
+    #[allow(clippy::needless_pass_by_value)]
     #[private]
     pub fn fast_transfer_send_tokens_callback(
         &mut self,
@@ -236,6 +246,31 @@ impl Contract {
             self.remove_advance(&content_hash);
             self.remove_fast_transfer_id(&transfer_id);
         }
+    }
+
+    /// Stops fast payouts from the given chains, or from all chains that have
+    /// fast provers now. The secure prover still pays, and settles the open
+    /// advances.
+    #[access_control_any(roles(Role::DAO, Role::FastTransferPauser))]
+    pub fn pause_fast_transfers(&mut self, chain_kinds: Option<Vec<ChainKind>>) {
+        let chain_kinds = chain_kinds.unwrap_or_else(|| self.fast_provers.provers.keys().collect());
+        self.fast_provers.paused_chains.extend(chain_kinds);
+    }
+
+    /// Allows fast payouts from the given chains again, or from all chains.
+    #[access_control_any(roles(Role::DAO))]
+    pub fn unpause_fast_transfers(&mut self, chain_kinds: Option<Vec<ChainKind>>) {
+        if let Some(chain_kinds) = chain_kinds {
+            for chain_kind in chain_kinds {
+                self.fast_provers.paused_chains.remove(&chain_kind);
+            }
+        } else {
+            self.fast_provers.paused_chains.clear();
+        }
+    }
+
+    pub fn get_paused_fast_transfer_chains(&self) -> Vec<ChainKind> {
+        self.fast_provers.paused_chains.iter().copied().collect()
     }
 
     /// Releases the limits without a proof, for transfers a reorg dropped.
@@ -316,8 +351,8 @@ impl Contract {
     }
 
     /// For the relayer: the first fast prover of `chain_kind` whose limits
-    /// the transfer fits now, or `None` for the secure prover. Only transfers
-    /// to NEAR can use it.
+    /// the transfer fits now, or `None` for the secure prover, also if fast
+    /// transfers are paused. Only transfers to NEAR can use it.
     #[allow(clippy::needless_pass_by_value)]
     pub fn get_fast_prover(
         &self,
@@ -326,6 +361,9 @@ impl Contract {
         amount: U128,
         native_fee: U128,
     ) -> Option<AccountId> {
+        if self.fast_provers.paused_chains.contains(&chain_kind) {
+            return None;
+        }
         let usd = self.transfer_usd_value(chain_kind, &token, amount.0, native_fee.0)?;
         let provers = self.fast_provers.provers.get(&chain_kind)?;
 
@@ -597,6 +635,13 @@ impl Contract {
             storage.available = storage.available.saturating_add(refund);
             self.accounts_balances.insert(storage_owner, &storage);
         }
+    }
+
+    fn assert_fast_transfers_not_paused(&self, chain_kind: ChainKind) {
+        require!(
+            !self.fast_provers.paused_chains.contains(&chain_kind),
+            BridgeError::FastTransfersPaused.as_ref()
+        );
     }
 
     fn fast_prover_index(&self, chain_kind: ChainKind, account_id: &AccountId) -> Option<usize> {

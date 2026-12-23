@@ -130,6 +130,7 @@ pub enum Role {
     TokenDeployer,
     PriceOperator,
     LimitReleaser,
+    FastTransferPauser,
 }
 
 #[ext_contract(ext_token)]

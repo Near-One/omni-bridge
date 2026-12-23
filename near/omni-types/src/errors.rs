@@ -22,6 +22,7 @@ pub enum BridgeError {
     FastTransferInProgress,
     FastTransferRecipientNotNear,
     FastTransferSameContentUnconfirmed,
+    FastTransfersPaused,
     FeeRecipientNotSetOrEmpty,
     IncorrectTargetUtxoAddress,
     InsufficientStorageDeposit,
