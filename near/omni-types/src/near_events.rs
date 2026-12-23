@@ -1,4 +1,4 @@
-use near_sdk::json_types::U128;
+use near_sdk::json_types::{Base58CryptoHash, U128};
 use near_sdk::serde_json::json;
 use near_sdk::{near, AccountId};
 
@@ -55,12 +55,22 @@ pub enum OmniBridgeEvent {
         old_token_id: AccountId,
         new_token_id: AccountId,
     },
-    /// The secure prover proved a transfer finalised through a fast prover,
-    /// so its fast-prover limit is released.
+    /// The secure prover proved a transfer already paid through a fast prover,
+    /// so it is not paid again and its fast-prover limit is released.
     FastTransferConfirmedEvent {
         transfer_id: TransferId,
+        /// Differs from `transfer_id` if a reorg changed the nonce, or if equal
+        /// transfers were proven in another order.
+        fast_transfer_id: TransferId,
         prover_account_id: AccountId,
         usd: U128,
+    },
+    /// The secure prover proved another transfer under an id already paid
+    /// through a fast prover: the source chain had a reorg.
+    FastTransferReorgedEvent {
+        transfer_id: TransferId,
+        fast_content_hash: Base58CryptoHash,
+        content_hash: Base58CryptoHash,
     },
 }
 

@@ -1,26 +1,33 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 
+use near_contract_standards::storage_management::StorageBalance;
 use near_plugins::{AccessControllable, Pausable};
-use near_sdk::json_types::U128;
+use near_sdk::json_types::{Base58CryptoHash, U128};
 use near_sdk::test_utils::VMContextBuilder;
 use near_sdk::{
-    borsh, test_vm_config, testing_env, AccountId, NearToken, PromiseOrValue, PromiseResult,
-    RuntimeFeesConfig,
+    borsh, serde_json, test_vm_config, testing_env, AccountId, NearToken, PromiseOrValue,
+    PromiseResult, RuntimeFeesConfig,
 };
-use omni_types::locker_args::FinTransferArgs;
+use omni_types::locker_args::{FinTransferArgs, StorageDepositAction};
 use omni_types::prover_result::{InitTransferMessage, ProverResult};
 use omni_types::sol_address::SolAddress;
-use omni_types::{ChainKind, EvmAddress, Fee, Nonce, OmniAddress, TransferId};
+use omni_types::{
+    get_native_token_address, ChainKind, EvmAddress, Fee, Nonce, OmniAddress, TransferId,
+    TransferMessage,
+};
 
-use crate::fast_prover::FastProverConfig;
+use crate::fast_prover::{content_hash, FastProverConfig};
 use crate::storage::Decimals;
+use crate::token_lock::LockAction;
 use crate::{Contract, Role};
 
 const DAO: &str = "dao.testnet";
 const RELAYER: &str = "relayer.testnet";
 const FACTORY: &str = "0x1234567890123456789012345678901234567890";
 const TOKEN: &str = "ft_contract.testnet";
+const RECIPIENT: &str = "alice.testnet";
+const LOCKED: u128 = 1_000_000;
 /// The USD value equals the amount.
 const PRICE_ONE_TO_ONE: u128 = 1_000_000_000_000_000_000_000_000;
 
@@ -58,7 +65,7 @@ fn prover(name: &str, usd_limit: u128) -> FastProverConfig {
 }
 
 /// Eth has fast provers `fast` (limit 100) and `safe` (limit 200). The relayer
-/// has a storage balance. Transfers go from Eth to Solana.
+/// has a storage balance. Transfers go from Eth to NEAR.
 fn contract() -> Contract {
     set_env(DAO, NearToken::from_yoctonear(0), vec![]);
     let mut contract = Contract::new(account("mpc.testnet"), account("wnear.testnet"));
@@ -72,7 +79,7 @@ fn contract() -> Contract {
     );
     contract
         .locked_tokens
-        .insert(&(ChainKind::Eth, account(TOKEN)), &1_000_000);
+        .insert(&(ChainKind::Eth, account(TOKEN)), &LOCKED);
     contract
         .locked_tokens
         .insert(&(ChainKind::Sol, account(TOKEN)), &0);
@@ -87,15 +94,13 @@ fn contract() -> Contract {
     contract
 }
 
+/// Transfers with different amounts are different transfers.
 fn message(origin_nonce: u64, amount: u128) -> InitTransferMessage {
-    let recipient: SolAddress = "2xNweLHLqbS9YpP3UyaPrxKqgqoC6yPBFyuLxA8qtgr4"
-        .parse()
-        .unwrap();
     InitTransferMessage {
         origin_nonce,
         token: token(),
         amount: U128(amount),
-        recipient: OmniAddress::Sol(recipient),
+        recipient: OmniAddress::Near(account(RECIPIENT)),
         fee: Fee::default(),
         sender: factory(),
         msg: String::new(),
@@ -103,10 +108,37 @@ fn message(origin_nonce: u64, amount: u128) -> InitTransferMessage {
     }
 }
 
+fn message_with_msg(origin_nonce: u64, amount: u128) -> InitTransferMessage {
+    InitTransferMessage {
+        msg: "call".to_string(),
+        ..message(origin_nonce, amount)
+    }
+}
+
+fn hash(message: &InitTransferMessage) -> Base58CryptoHash {
+    content_hash(message).into()
+}
+
+/// The proof, and the storage balance of the recipient.
 fn proven(message: InitTransferMessage) -> Vec<PromiseResult> {
-    vec![PromiseResult::Successful(
-        borsh::to_vec(&ProverResult::InitTransfer(message)).unwrap(),
-    )]
+    vec![
+        PromiseResult::Successful(borsh::to_vec(&ProverResult::InitTransfer(message)).unwrap()),
+        PromiseResult::Successful(
+            serde_json::to_vec(&Some(StorageBalance {
+                total: NearToken::from_near(1),
+                available: NearToken::from_near(0),
+            }))
+            .unwrap(),
+        ),
+    ]
+}
+
+fn storage_actions() -> Vec<StorageDepositAction> {
+    vec![StorageDepositAction {
+        token_id: account(TOKEN),
+        account_id: account(RECIPIENT),
+        storage_deposit_amount: None,
+    }]
 }
 
 fn id(origin_nonce: u64) -> TransferId {
@@ -116,24 +148,99 @@ fn id(origin_nonce: u64) -> TransferId {
     }
 }
 
+fn fin_fast_message(
+    contract: &mut Contract,
+    prover: &str,
+    message: InitTransferMessage,
+) -> PromiseOrValue<Nonce> {
+    set_env(RELAYER, NearToken::from_near(1), proven(message));
+    contract.fin_transfer_fast_callback(
+        &storage_actions(),
+        account(RELAYER),
+        ChainKind::Eth,
+        account(prover),
+    )
+}
+
 fn fin_fast(
     contract: &mut Contract,
     prover: &str,
     origin_nonce: u64,
     amount: u128,
 ) -> PromiseOrValue<Nonce> {
-    set_env(
-        RELAYER,
-        NearToken::from_near(1),
-        proven(message(origin_nonce, amount)),
-    );
-    contract.fin_transfer_fast_callback(&vec![], account(RELAYER), ChainKind::Eth, account(prover))
+    fin_fast_message(contract, prover, message(origin_nonce, amount))
 }
 
 /// The normal `fin_transfer` with a proof from the secure prover.
-fn confirm(contract: &mut Contract, message: InitTransferMessage) -> PromiseOrValue<Nonce> {
+fn secure(contract: &mut Contract, message: InitTransferMessage) -> PromiseOrValue<Nonce> {
     set_env(RELAYER, NearToken::from_near(1), proven(message));
-    contract.fin_transfer_callback(&vec![], account(RELAYER), ChainKind::Eth)
+    contract.fin_transfer_callback(&storage_actions(), account(RELAYER), ChainKind::Eth)
+}
+
+/// Asserts that the secure proof finalises the id without a payout.
+fn secure_settles(contract: &mut Contract, message: InitTransferMessage) {
+    let paid_before = paid_out(contract);
+    let id = id(message.origin_nonce);
+    assert!(matches!(
+        secure(contract, message),
+        PromiseOrValue::Value(0)
+    ));
+    assert_eq!(paid_out(contract), paid_before);
+    assert!(contract.is_transfer_finalised(id));
+}
+
+/// Asserts that the secure proof finalises the id and pays.
+fn secure_pays(contract: &mut Contract, message: InitTransferMessage) {
+    let paid_before = paid_out(contract);
+    let id = id(message.origin_nonce);
+    let amount = message.amount.0;
+    assert!(matches!(
+        secure(contract, message),
+        PromiseOrValue::Promise(_)
+    ));
+    assert_eq!(paid_out(contract), paid_before + amount);
+    assert!(contract.is_transfer_finalised(id));
+}
+
+/// Everything paid out so far: each payout unlocks its amount.
+fn paid_out(contract: &Contract) -> u128 {
+    LOCKED
+        - contract
+            .get_locked_tokens(ChainKind::Eth, account(TOKEN))
+            .unwrap()
+            .0
+}
+
+/// The result of `ft_transfer_call` of a fast payout.
+fn resolve_fast_call(contract: &mut Contract, message: &InitTransferMessage, used: u128) {
+    set_env(
+        "contract.testnet",
+        NearToken::from_yoctonear(0),
+        vec![PromiseResult::Successful(
+            serde_json::to_vec(&U128(used)).unwrap(),
+        )],
+    );
+    contract.fast_transfer_send_tokens_callback(
+        TransferMessage {
+            origin_nonce: message.origin_nonce,
+            token: message.token.clone(),
+            amount: message.amount,
+            recipient: message.recipient.clone(),
+            fee: message.fee.clone(),
+            sender: message.sender.clone(),
+            msg: message.msg.clone(),
+            destination_nonce: 1,
+            origin_transfer_id: None,
+        },
+        &account(RELAYER),
+        true,
+        vec![LockAction::Unlocked {
+            chain_kind: ChainKind::Eth,
+            token_id: account(TOKEN),
+            amount: message.amount.0,
+        }],
+        content_hash(message),
+    );
 }
 
 fn in_flight(contract: &Contract, prover: &str) -> u128 {
@@ -149,12 +256,6 @@ fn relayer_available(contract: &Contract) -> NearToken {
         .available
 }
 
-/// Lets the same transfer be finalised again, as after a failed transfer to NEAR.
-fn unfinalise(contract: &mut Contract, origin_nonce: u64) {
-    contract.finalised_transfers.remove(&id(origin_nonce));
-    contract.pending_transfers.remove(&id(origin_nonce));
-}
-
 #[test]
 fn fin_transfer_fast_callback_uses_the_limit_and_charges_the_relayer() {
     let mut contract = contract();
@@ -162,12 +263,22 @@ fn fin_transfer_fast_callback_uses_the_limit_and_charges_the_relayer() {
 
     assert!(matches!(
         fin_fast(&mut contract, "fast", 1, 60),
-        PromiseOrValue::Value(_)
+        PromiseOrValue::Promise(_)
     ));
 
-    assert!(contract.is_transfer_finalised(id(1)));
+    // Only the secure prover finalises the id.
+    assert!(!contract.is_transfer_finalised(id(1)));
+    assert_eq!(
+        contract.get_fast_transfer_hash(id(1)),
+        Some(hash(&message(1, 60)))
+    );
+    assert_eq!(paid_out(&contract), 60);
     assert_eq!(in_flight(&contract, "fast"), 60);
-    let unconfirmed = contract.get_unconfirmed_transfer(id(1)).unwrap();
+    let unconfirmed = contract
+        .get_unconfirmed_transfer(hash(&message(1, 60)))
+        .unwrap();
+    assert_eq!(unconfirmed.transfer_id, id(1));
+    assert!(unconfirmed.paid);
     assert_eq!(unconfirmed.prover_account_id, account("fast"));
     assert_eq!(unconfirmed.usd, U128(60));
     assert_eq!(unconfirmed.storage_owner, account(RELAYER));
@@ -212,92 +323,154 @@ fn fin_transfer_fast_callback_with_an_unknown_prover_panics() {
 }
 
 #[test]
-fn fin_transfer_fast_callback_counts_a_retried_transfer_once() {
+#[should_panic(expected = "ERR_FAST_TRANSFER_RECIPIENT_NOT_NEAR")]
+fn fin_transfer_fast_callback_to_another_chain_panics() {
     let mut contract = contract();
-    let _ = fin_fast(&mut contract, "fast", 1, 60);
-    unfinalise(&mut contract, 1);
-
-    let _ = fin_fast(&mut contract, "fast", 1, 60);
-
-    assert_eq!(in_flight(&contract, "fast"), 60);
-    assert_eq!(contract.get_unconfirmed_transfers_count(), 1);
+    let recipient: SolAddress = "2xNweLHLqbS9YpP3UyaPrxKqgqoC6yPBFyuLxA8qtgr4"
+        .parse()
+        .unwrap();
+    let mut message = message(1, 60);
+    message.recipient = OmniAddress::Sol(recipient);
+    let _ = fin_fast_message(&mut contract, "fast", message);
 }
 
 #[test]
-#[should_panic(expected = "ERR_UNCONFIRMED_TRANSFER_MISMATCH")]
-fn fin_transfer_fast_callback_rejects_another_transfer_with_an_unconfirmed_id() {
+fn fin_transfer_fast_callback_counts_the_native_fee() {
     let mut contract = contract();
-    let _ = fin_fast(&mut contract, "fast", 1, 60);
-    unfinalise(&mut contract, 1);
-    let _ = fin_fast(&mut contract, "fast", 1, 61);
-}
+    set_env(DAO, NearToken::from_yoctonear(0), vec![]);
+    let native = get_native_token_address(ChainKind::Eth).unwrap();
+    contract.set_token_prices(vec![(native, Some(U128(PRICE_ONE_TO_ONE)))]);
 
-#[test]
-fn fin_transfer_callback_of_a_fast_transfer_releases_the_limit_and_refunds_storage() {
-    let mut contract = contract();
-    let available_before = relayer_available(&contract);
-    let _ = fin_fast(&mut contract, "fast", 1, 60);
-    assert!(!contract.is_transfer_confirmed(id(1)));
-
-    assert!(matches!(
-        confirm(&mut contract, message(1, 60)),
-        PromiseOrValue::Value(0)
-    ));
-
-    assert_eq!(in_flight(&contract, "fast"), 0);
-    assert_eq!(contract.get_unconfirmed_transfer(id(1)), None);
-    assert_eq!(relayer_available(&contract), available_before);
-    assert!(contract.is_transfer_confirmed(id(1)));
     assert_eq!(
-        contract.get_fast_prover(ChainKind::Eth, token(), U128(100)),
+        contract.get_fast_prover(ChainKind::Eth, token(), U128(60), U128(41)),
+        Some(account("safe"))
+    );
+    assert_eq!(
+        contract.get_fast_prover(ChainKind::Eth, token(), U128(60), U128(40)),
         Some(account("fast"))
     );
 }
 
 #[test]
-fn fin_transfer_callback_of_an_unfinalised_fast_transfer_releases_and_finalises() {
+#[should_panic(expected = "ERR_TOKEN_PRICE_NOT_SET")]
+fn fin_transfer_fast_callback_with_an_unpriced_native_fee_panics() {
+    let mut contract = contract();
+    let mut message = message(1, 60);
+    message.fee.native_fee = U128(1);
+    let _ = fin_fast_message(&mut contract, "fast", message);
+}
+
+#[test]
+#[should_panic(expected = "ERR_FAST_TRANSFER_ALREADY_PAID")]
+fn fin_transfer_fast_callback_pays_an_id_once() {
     let mut contract = contract();
     let _ = fin_fast(&mut contract, "fast", 1, 60);
-    unfinalise(&mut contract, 1);
+    let _ = fin_fast(&mut contract, "fast", 1, 30);
+}
 
-    assert!(matches!(
-        confirm(&mut contract, message(1, 60)),
-        PromiseOrValue::Value(_)
-    ));
-
-    assert_eq!(in_flight(&contract, "fast"), 0);
-    assert!(contract.is_transfer_finalised(id(1)));
-    assert!(contract.is_transfer_confirmed(id(1)));
+#[test]
+#[should_panic(expected = "ERR_FAST_TRANSFER_SAME_CONTENT_UNCONFIRMED")]
+fn fin_transfer_fast_callback_pays_the_same_content_once() {
+    let mut contract = contract();
+    let _ = fin_fast(&mut contract, "fast", 1, 30);
+    let _ = fin_fast(&mut contract, "safe", 2, 30);
 }
 
 #[test]
 #[should_panic(expected = "ERR_TRANSFER_ALREADY_FINALISED")]
-fn fin_transfer_callback_with_another_message_keeps_the_limit() {
+fn fin_transfer_fast_callback_of_a_finalised_transfer_panics() {
     let mut contract = contract();
+    secure_pays(&mut contract, message(1, 60));
     let _ = fin_fast(&mut contract, "fast", 1, 60);
-    // Panics as a repeated finalisation; the reverted receipt keeps the limit.
-    let _ = confirm(&mut contract, message(1, 59));
 }
 
 #[test]
-fn fin_transfer_callback_with_another_message_does_not_release() {
+fn secure_proof_settles_a_fast_transfer_and_refunds_storage() {
+    let mut contract = contract();
+    let available_before = relayer_available(&contract);
+    let _ = fin_fast(&mut contract, "fast", 1, 60);
+
+    secure_settles(&mut contract, message(1, 60));
+
+    assert_eq!(paid_out(&contract), 60);
+    assert_eq!(in_flight(&contract, "fast"), 0);
+    assert_eq!(contract.get_unconfirmed_transfers_count(), 0);
+    assert_eq!(contract.get_fast_transfer_hash(id(1)), None);
+    assert!(relayer_available(&contract) >= available_before);
+}
+
+#[test]
+fn reordered_transfers_are_paid_once_if_one_was_fast() {
     let mut contract = contract();
     let _ = fin_fast(&mut contract, "fast", 1, 60);
-    set_env(RELAYER, NearToken::from_near(1), vec![]);
 
-    assert!(!contract.confirm_fast_transfer(&message(1, 59)));
+    // The reorg swapped the nonces of 60 and 70.
+    secure_settles(&mut contract, message(2, 60));
+    secure_pays(&mut contract, message(1, 70));
+
+    assert_eq!(paid_out(&contract), 130);
+    assert_eq!(in_flight(&contract, "fast"), 0);
+    assert_eq!(contract.get_unconfirmed_transfers_count(), 0);
+    assert_eq!(contract.get_fast_transfer_hash(id(1)), None);
+}
+
+#[test]
+fn reordered_transfers_are_paid_once_in_the_other_order_of_proofs() {
+    let mut contract = contract();
+    let _ = fin_fast(&mut contract, "fast", 1, 60);
+
+    secure_pays(&mut contract, message(1, 70));
+    secure_settles(&mut contract, message(2, 60));
+
+    assert_eq!(paid_out(&contract), 130);
+    assert_eq!(in_flight(&contract, "fast"), 0);
+}
+
+#[test]
+fn reordered_transfers_are_paid_once_if_both_were_fast() {
+    let mut contract = contract();
+    let _ = fin_fast(&mut contract, "fast", 1, 60);
+    let _ = fin_fast(&mut contract, "safe", 2, 70);
+
+    secure_settles(&mut contract, message(1, 70));
+    secure_settles(&mut contract, message(2, 60));
+
+    assert_eq!(paid_out(&contract), 130);
+    assert_eq!(in_flight(&contract, "fast"), 0);
+    assert_eq!(in_flight(&contract, "safe"), 0);
+}
+
+#[test]
+fn equal_transfers_are_all_paid() {
+    let mut contract = contract();
+    let _ = fin_fast(&mut contract, "fast", 1, 60);
+
+    // Two real deposits, the second one proven first.
+    secure_settles(&mut contract, message(2, 60));
+    secure_pays(&mut contract, message(1, 60));
+
+    assert_eq!(paid_out(&contract), 120);
+}
+
+#[test]
+#[should_panic(expected = "ERR_TRANSFER_ALREADY_FINALISED")]
+fn repeated_secure_proof_does_not_settle_another_advance() {
+    let mut contract = contract();
+    secure_pays(&mut contract, message(1, 60));
+    let _ = fin_fast(&mut contract, "fast", 2, 60);
+    // The same content, but this deposit was already used.
+    let _ = secure(&mut contract, message(1, 60));
+}
+
+#[test]
+fn secure_proof_of_other_content_keeps_the_advance() {
+    let mut contract = contract();
+    let _ = fin_fast(&mut contract, "fast", 1, 60);
+
+    secure_pays(&mut contract, message(1, 59));
 
     assert_eq!(in_flight(&contract, "fast"), 60);
-    assert!(!contract.is_transfer_confirmed(id(1)));
-}
-
-#[test]
-#[should_panic(expected = "ERR_TRANSFER_ALREADY_FINALISED")]
-fn fin_transfer_callback_of_a_finalised_normal_transfer_panics() {
-    let mut contract = contract();
-    let _ = confirm(&mut contract, message(1, 60));
-    assert!(contract.is_transfer_confirmed(id(1)));
-    let _ = confirm(&mut contract, message(1, 60));
+    assert_eq!(contract.get_unconfirmed_transfers_count(), 1);
 }
 
 #[test]
@@ -309,37 +482,66 @@ fn fin_transfer_callback_from_another_emitter_panics() {
     forged.emitter_address = OmniAddress::Eth(
         EvmAddress::from_str("0x0000000000000000000000000000000000000002").unwrap(),
     );
-    let _ = confirm(&mut contract, forged);
+    let _ = secure(&mut contract, forged);
 }
 
 #[test]
-#[should_panic(expected = "ERR_TRANSFER_ALREADY_FINALISED")]
-fn fin_transfer_fast_callback_of_a_finalised_transfer_does_not_release() {
+#[should_panic(expected = "ERR_FAST_TRANSFER_IN_PROGRESS")]
+fn secure_proof_waits_for_the_result_of_a_fast_call() {
     let mut contract = contract();
-    let _ = fin_fast(&mut contract, "fast", 1, 60);
-    // A fast retry is counted once and then fails as a repeat; it never confirms.
-    let _ = fin_fast(&mut contract, "fast", 1, 60);
+    let _ = fin_fast_message(&mut contract, "fast", message_with_msg(1, 60));
+    let _ = secure(&mut contract, message_with_msg(1, 60));
 }
 
 #[test]
-fn is_transfer_confirmed_is_false_for_an_unknown_transfer() {
-    let contract = contract();
-    assert!(!contract.is_transfer_confirmed(id(1)));
+fn accepted_fast_call_is_settled() {
+    let mut contract = contract();
+    let transfer = message_with_msg(1, 60);
+    let _ = fin_fast_message(&mut contract, "fast", transfer.clone());
+    resolve_fast_call(&mut contract, &transfer, 60);
+
+    secure_settles(&mut contract, transfer);
+    assert_eq!(in_flight(&contract, "fast"), 0);
 }
 
 #[test]
-fn release_fast_transfers_releases_without_a_proof() {
+fn refused_fast_call_leaves_no_advance() {
+    let mut contract = contract();
+    let transfer = message_with_msg(1, 60);
+    let available_before = relayer_available(&contract);
+    let _ = fin_fast_message(&mut contract, "fast", transfer.clone());
+    resolve_fast_call(&mut contract, &transfer, 0);
+
+    assert_eq!(paid_out(&contract), 0);
+    assert_eq!(in_flight(&contract, "fast"), 0);
+    assert_eq!(contract.get_unconfirmed_transfers_count(), 0);
+    assert_eq!(contract.get_fast_transfer_hash(id(1)), None);
+    assert!(relayer_available(&contract) >= available_before);
+
+    secure_pays(&mut contract, transfer);
+}
+
+#[test]
+fn release_fast_transfers_frees_the_limit_but_keeps_the_advance() {
     let mut contract = contract();
     let _ = fin_fast(&mut contract, "fast", 1, 60);
     let _ = fin_fast(&mut contract, "safe", 2, 100);
 
     set_env(DAO, NearToken::from_yoctonear(0), vec![]);
-    // Unknown ids are skipped.
-    contract.release_fast_transfers(vec![id(1), id(2), id(3)]);
+    // Unknown hashes are skipped, and a repeated one releases once.
+    contract.release_fast_transfers(vec![
+        hash(&message(1, 60)),
+        hash(&message(1, 60)),
+        hash(&message(3, 1)),
+    ]);
 
     assert_eq!(in_flight(&contract, "fast"), 0);
-    assert_eq!(in_flight(&contract, "safe"), 0);
-    assert_eq!(contract.get_unconfirmed_transfers_count(), 0);
+    assert_eq!(in_flight(&contract, "safe"), 100);
+    assert_eq!(contract.get_unconfirmed_transfers_count(), 2);
+
+    // It was not dropped after all.
+    secure_settles(&mut contract, message(5, 60));
+    assert_eq!(in_flight(&contract, "safe"), 100);
 }
 
 #[test]
@@ -347,7 +549,7 @@ fn release_fast_transfers_releases_without_a_proof() {
 fn release_fast_transfers_needs_a_role() {
     let mut contract = contract();
     set_env(RELAYER, NearToken::from_yoctonear(0), vec![]);
-    contract.release_fast_transfers(vec![id(1)]);
+    contract.release_fast_transfers(vec![hash(&message(1, 60))]);
 }
 
 #[test]
@@ -364,7 +566,7 @@ fn set_fast_provers_drops_a_prover_after_release() {
     let mut contract = contract();
     let _ = fin_fast(&mut contract, "fast", 1, 60);
     set_env(DAO, NearToken::from_yoctonear(0), vec![]);
-    contract.release_fast_transfers(vec![id(1)]);
+    contract.release_fast_transfers(vec![hash(&message(1, 60))]);
 
     contract.set_fast_provers(ChainKind::Eth, vec![prover("safe", 200)]);
     assert_eq!(
@@ -410,25 +612,25 @@ fn set_token_prices_with_zero_panics() {
 fn get_fast_prover_picks_the_first_prover_whose_limits_fit() {
     let mut contract = contract();
     assert_eq!(
-        contract.get_fast_prover(ChainKind::Eth, token(), U128(100)),
+        contract.get_fast_prover(ChainKind::Eth, token(), U128(100), U128(0)),
         Some(account("fast"))
     );
 
     let _ = fin_fast(&mut contract, "fast", 1, 60);
     assert_eq!(
-        contract.get_fast_prover(ChainKind::Eth, token(), U128(40)),
+        contract.get_fast_prover(ChainKind::Eth, token(), U128(40), U128(0)),
         Some(account("fast"))
     );
     assert_eq!(
-        contract.get_fast_prover(ChainKind::Eth, token(), U128(41)),
+        contract.get_fast_prover(ChainKind::Eth, token(), U128(41), U128(0)),
         Some(account("safe"))
     );
     assert_eq!(
-        contract.get_fast_prover(ChainKind::Eth, token(), U128(140)),
+        contract.get_fast_prover(ChainKind::Eth, token(), U128(140), U128(0)),
         Some(account("safe"))
     );
     assert_eq!(
-        contract.get_fast_prover(ChainKind::Eth, token(), U128(141)),
+        contract.get_fast_prover(ChainKind::Eth, token(), U128(141), U128(0)),
         None
     );
 }
@@ -440,12 +642,13 @@ fn get_fast_prover_without_a_price_or_fast_provers_is_none() {
         contract.get_fast_prover(
             ChainKind::Eth,
             OmniAddress::Near(account("other.testnet")),
-            U128(1)
+            U128(1),
+            U128(0)
         ),
         None
     );
     assert_eq!(
-        contract.get_fast_prover(ChainKind::Base, token(), U128(1)),
+        contract.get_fast_prover(ChainKind::Base, token(), U128(1), U128(0)),
         None
     );
 }
@@ -468,7 +671,7 @@ fn get_unconfirmed_transfers_pages_through_all() {
 
     let page = contract.get_unconfirmed_transfers(Some(1), Some(1));
     assert_eq!(page.len(), 1);
-    assert_eq!(page[0].0, id(2));
+    assert_eq!(page[0].1.transfer_id, id(2));
     assert!(contract.get_unconfirmed_transfers(Some(5), None).is_empty());
 }
 

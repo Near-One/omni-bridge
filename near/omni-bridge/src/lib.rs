@@ -107,6 +107,7 @@ enum StorageKey {
     TokenPrices,
     FastInFlightUsd,
     UnconfirmedTransfers,
+    FastTransferIds,
 }
 
 #[derive(AccessControlRole, Deserialize, Serialize, Copy, Clone)]
@@ -685,11 +686,18 @@ impl Contract {
             .validate_chain(chain_kind, self.factories.get(&chain_kind).as_ref())
             .unwrap_or_else(|err| env::panic_str(err.to_string().as_str()));
 
-        // A transfer finalised through a fast prover is confirmed by this proof.
-        if self.confirm_fast_transfer(&init_transfer)
-            && self.is_transfer_finalised(fast_prover::transfer_id_of(&init_transfer))
-        {
-            Self::refund(predecessor_account_id, env::attached_deposit());
+        self.close_fast_transfer_id(&init_transfer);
+
+        // Already paid through a fast prover, maybe under another nonce: only
+        // finalise the id. A finalised id panics here and settles nothing.
+        if self.settle_advance(&init_transfer) {
+            let required_balance =
+                self.add_fin_transfer(&fast_prover::transfer_id_of(&init_transfer));
+            self.update_storage_balance(
+                predecessor_account_id,
+                required_balance,
+                env::attached_deposit(),
+            );
             return PromiseOrValue::Value(0);
         }
 
@@ -697,6 +705,7 @@ impl Contract {
             init_transfer,
             storage_deposit_actions,
             predecessor_account_id,
+            None,
         )
     }
 
@@ -1401,52 +1410,15 @@ impl Contract {
         #[serializer(borsh)] storage_owner: &AccountId,
         #[serializer(borsh)] lock_actions: Vec<LockAction>,
     ) {
-        let token = self.get_token_id(&transfer_message.token);
+        let transfer_id = transfer_message.get_transfer_id();
 
-        if Self::is_refund_required(is_ft_transfer_call) {
-            self.burn_tokens_if_needed(
-                token.clone(),
-                U128(
-                    transfer_message
-                        .amount_without_fee()
-                        .near_expect(BridgeError::InvalidFee),
-                ),
-            );
-
-            self.revert_lock_actions(&lock_actions);
-
-            self.remove_fin_transfer(&transfer_message.get_transfer_id(), storage_owner);
-
-            env::log_str(
-                &OmniBridgeEvent::FailedFinTransferEvent { transfer_message }.to_log_string(),
-            );
-        } else {
-            // Send fee to the fee recipient
-            if transfer_message.fee.fee.0 > 0 {
-                if self.is_deployed_token(&token) {
-                    ext_token::ext(token)
-                        .with_static_gas(MINT_TOKEN_GAS)
-                        .mint(fee_recipient.clone(), transfer_message.fee.fee, None)
-                        .detach();
-                } else {
-                    ext_token::ext(token)
-                        .with_attached_deposit(ONE_YOCTO)
-                        .with_static_gas(FT_TRANSFER_GAS)
-                        .ft_transfer(fee_recipient.clone(), transfer_message.fee.fee, None)
-                        .detach();
-                }
-            }
-
-            if transfer_message.fee.native_fee.0 > 0 {
-                let native_token_id = self.get_native_token_id(transfer_message.get_origin_chain());
-
-                ext_token::ext(native_token_id)
-                    .with_static_gas(MINT_TOKEN_GAS)
-                    .mint(fee_recipient.clone(), transfer_message.fee.native_fee, None)
-                    .detach();
-            }
-
-            env::log_str(&OmniBridgeEvent::FinTransferEvent { transfer_message }.to_log_string());
+        if !self.resolve_send_tokens(
+            transfer_message,
+            fee_recipient,
+            is_ft_transfer_call,
+            &lock_actions,
+        ) {
+            self.remove_fin_transfer(&transfer_id, storage_owner);
         }
     }
 
@@ -1568,6 +1540,8 @@ impl Contract {
         U128(0)
     }
 
+    /// `fast_content_hash` is set for a payout through a fast prover. It does not
+    /// finalise the transfer id, the advance is recorded by the caller.
     #[allow(clippy::too_many_lines, clippy::ptr_arg)]
     fn process_fin_transfer_to_near(
         &mut self,
@@ -1575,8 +1549,13 @@ impl Contract {
         predecessor_account_id: &AccountId,
         transfer_message: TransferMessage,
         storage_deposit_actions: &Vec<StorageDepositAction>,
+        fast_content_hash: Option<CryptoHash>,
     ) -> Promise {
-        let mut required_balance = self.add_fin_transfer(&transfer_message.get_transfer_id());
+        let mut required_balance = if fast_content_hash.is_some() {
+            NO_DEPOSIT
+        } else {
+            self.add_fin_transfer(&transfer_message.get_transfer_id())
+        };
 
         let token = self.get_token_id(&transfer_message.token);
 
@@ -1652,17 +1631,27 @@ impl Contract {
             ),
             &msg,
         )
-        .then(
-            Self::ext(env::current_account_id())
-                .with_static_gas(SEND_TOKENS_CALLBACK_GAS)
-                .fin_transfer_send_tokens_callback(
+        .then({
+            let callback =
+                Self::ext(env::current_account_id()).with_static_gas(SEND_TOKENS_CALLBACK_GAS);
+            if let Some(content_hash) = fast_content_hash {
+                callback.fast_transfer_send_tokens_callback(
+                    transfer_message,
+                    &fee_recipient,
+                    !msg.is_empty(),
+                    lock_actions,
+                    content_hash,
+                )
+            } else {
+                callback.fin_transfer_send_tokens_callback(
                     transfer_message,
                     &fee_recipient,
                     !msg.is_empty(),
                     predecessor_account_id,
                     lock_actions,
-                ),
-        )
+                )
+            }
+        })
     }
 
     fn process_fin_transfer_to_other_chain(
@@ -1932,12 +1921,72 @@ impl Contract {
         }
     }
 
-    /// Finalises a proven and chain-checked `InitTransfer`.
+    /// Handles the result of `send_tokens`: pays the fees, or reverts the locks if
+    /// the recipient refused the tokens. Returns whether the tokens were sent.
+    fn resolve_send_tokens(
+        &mut self,
+        transfer_message: TransferMessage,
+        fee_recipient: &AccountId,
+        is_ft_transfer_call: bool,
+        lock_actions: &[LockAction],
+    ) -> bool {
+        let token = self.get_token_id(&transfer_message.token);
+
+        if Self::is_refund_required(is_ft_transfer_call) {
+            self.burn_tokens_if_needed(
+                token.clone(),
+                U128(
+                    transfer_message
+                        .amount_without_fee()
+                        .near_expect(BridgeError::InvalidFee),
+                ),
+            );
+
+            self.revert_lock_actions(lock_actions);
+
+            env::log_str(
+                &OmniBridgeEvent::FailedFinTransferEvent { transfer_message }.to_log_string(),
+            );
+            false
+        } else {
+            // Send fee to the fee recipient
+            if transfer_message.fee.fee.0 > 0 {
+                if self.is_deployed_token(&token) {
+                    ext_token::ext(token)
+                        .with_static_gas(MINT_TOKEN_GAS)
+                        .mint(fee_recipient.clone(), transfer_message.fee.fee, None)
+                        .detach();
+                } else {
+                    ext_token::ext(token)
+                        .with_attached_deposit(ONE_YOCTO)
+                        .with_static_gas(FT_TRANSFER_GAS)
+                        .ft_transfer(fee_recipient.clone(), transfer_message.fee.fee, None)
+                        .detach();
+                }
+            }
+
+            if transfer_message.fee.native_fee.0 > 0 {
+                let native_token_id = self.get_native_token_id(transfer_message.get_origin_chain());
+
+                ext_token::ext(native_token_id)
+                    .with_static_gas(MINT_TOKEN_GAS)
+                    .mint(fee_recipient.clone(), transfer_message.fee.native_fee, None)
+                    .detach();
+            }
+
+            env::log_str(&OmniBridgeEvent::FinTransferEvent { transfer_message }.to_log_string());
+            true
+        }
+    }
+
+    /// Finalises a proven and chain-checked `InitTransfer`. With
+    /// `fast_content_hash` it is a fast payout: see `process_fin_transfer_to_near`.
     fn finalise_init_transfer(
         &mut self,
         init_transfer: InitTransferMessage,
         storage_deposit_actions: &Vec<StorageDepositAction>,
         predecessor_account_id: AccountId,
+        fast_content_hash: Option<CryptoHash>,
     ) -> PromiseOrValue<Nonce> {
         let decimals = self
             .token_decimals
@@ -1964,6 +2013,7 @@ impl Contract {
                 &predecessor_account_id,
                 transfer_message,
                 storage_deposit_actions,
+                fast_content_hash,
             )
             .into()
         } else {

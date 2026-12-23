@@ -4,21 +4,34 @@
 //! prover has not confirmed yet. The limits are nested: a transfer through a
 //! fast prover also uses the limits of all the fast provers after it.
 //!
-//! The limit is used in the receipt that finalises the transfer, so a transfer
-//! the bridge rejects uses no limit.
+//! The limit is used in the receipt that pays the transfer, so a transfer the
+//! bridge rejects uses no limit.
+//!
+//! A reorg may give the same transfer another nonce. So a fast payout does not
+//! finalise its `TransferId`: it is an advance, recorded by the content of the
+//! transfer without the nonce. The first secure proof of a transfer with this
+//! content, whatever its nonce, settles the advance instead of paying again.
+//! At most one advance per content is open, so equal transfers wait for the
+//! secure prover, and the number of payouts matches the number of deposits.
+//!
+//! Only transfers to NEAR: for other chains `pending_transfers` is keyed by the
+//! nonce too.
 
 use near_plugins::{access_control_any, pause, AccessControllable, Pausable};
 use near_sdk::collections::{LookupMap, UnorderedMap};
-use near_sdk::json_types::U128;
+use near_sdk::json_types::{Base58CryptoHash, U128};
 use near_sdk::{env, near, require, AccountId, CryptoHash, NearToken, Promise, PromiseOrValue};
 use omni_types::errors::BridgeError;
 use omni_types::locker_args::{FinTransferArgs, StorageDepositAction};
 use omni_types::near_events::OmniBridgeEvent;
 use omni_types::prover_result::{InitTransferMessage, ProofMessage, ProverResult};
-use omni_types::{ChainKind, Nonce, OmniAddress, TransferId};
+use omni_types::{
+    get_native_token_address, ChainKind, Fee, Nonce, OmniAddress, TransferId, TransferMessage,
+};
 use omni_utils::macros::trusted_relayer;
 use omni_utils::near_expect::NearExpect;
 
+use crate::token_lock::LockAction;
 use crate::{
     ext_omni_prover_proxy, Contract, ContractExt, Role, StorageKey, FIN_TRANSFER_CALLBACK_GAS,
     NO_DEPOSIT, VERIFY_PROOF_GAS,
@@ -33,6 +46,8 @@ const PRICE_SCALE: u128 = 1_000_000_000_000_000_000_000_000;
 /// Storage of one `unconfirmed_transfers` entry: three records (index, key,
 /// value), each with a 2-byte prefix and 40 bytes of per-record overhead.
 const UNCONFIRMED_ENTRY_OVERHEAD_BYTES: u64 = 3 * (40 + 2) + 3 * 8;
+/// Storage of one `fast_transfer_ids` entry: one record with a 1-byte prefix.
+const FAST_TRANSFER_ID_OVERHEAD_BYTES: u64 = 40 + 1;
 
 #[near(serializers = [borsh, json])]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,18 +58,28 @@ pub struct FastProverConfig {
     pub usd_limit: U128,
 }
 
-/// A transfer finalised through a fast prover, not yet confirmed by the
-/// secure prover.
+/// An advance: a transfer paid through a fast prover, not yet confirmed by the
+/// secure prover. Stored by the content hash of the transfer.
 #[near(serializers = [borsh, json])]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnconfirmedTransfer {
     pub chain_kind: ChainKind,
+    /// The id the fast prover saw. After a reorg the transfer may have another.
+    pub transfer_id: TransferId,
     pub prover_account_id: AccountId,
+    /// Counted in the limits. Zero after `release_fast_transfers`.
     pub usd: U128,
-    /// So a different transfer with the same id (after a reorg) cannot
-    /// confirm this one.
-    pub message_hash: CryptoHash,
+    /// `false` while the outcome of `ft_transfer_call` is unknown. Such an
+    /// advance cannot be settled yet: the recipient may still refuse the tokens.
+    pub paid: bool,
     /// Paid for the storage of this entry and gets it back on release.
+    pub storage_owner: AccountId,
+}
+
+/// A `TransferId` paid through a fast prover and not yet finalised.
+#[near(serializers = [borsh])]
+pub struct FastTransferId {
+    pub content_hash: CryptoHash,
     pub storage_owner: AccountId,
 }
 
@@ -65,7 +90,11 @@ pub struct FastProvers {
     pub token_prices: LookupMap<OmniAddress, u128>,
     /// USD of the unconfirmed transfers through each prover itself, per chain.
     pub in_flight_usd: LookupMap<(ChainKind, AccountId), u128>,
-    pub unconfirmed_transfers: UnorderedMap<TransferId, UnconfirmedTransfer>,
+    /// By content hash.
+    pub unconfirmed_transfers: UnorderedMap<CryptoHash, UnconfirmedTransfer>,
+    /// So that a fast prover pays each id at most once. Removed when the id is
+    /// finalised.
+    pub fast_transfer_ids: LookupMap<TransferId, FastTransferId>,
 }
 
 impl FastProvers {
@@ -75,6 +104,7 @@ impl FastProvers {
             token_prices: LookupMap::new(StorageKey::TokenPrices),
             in_flight_usd: LookupMap::new(StorageKey::FastInFlightUsd),
             unconfirmed_transfers: UnorderedMap::new(StorageKey::UnconfirmedTransfers),
+            fast_transfer_ids: LookupMap::new(StorageKey::FastTransferIds),
         }
     }
 }
@@ -82,8 +112,9 @@ impl FastProvers {
 #[trusted_relayer]
 #[near]
 impl Contract {
-    /// `fin_transfer` through a fast prover of `args.chain_kind`. The relayer
-    /// pays for the `unconfirmed_transfers` entry from its storage balance
+    /// Pays a transfer to NEAR through a fast prover of `args.chain_kind`. The
+    /// transfer becomes finalised only by the usual `fin_transfer`. The relayer
+    /// pays for the storage of the advance from its storage balance
     /// (see `required_balance_for_fast_transfer`). Paused together with
     /// `fin_transfer`.
     #[payable]
@@ -128,8 +159,8 @@ impl Contract {
         )
     }
 
-    /// Uses the fast prover's limits, then finalises the transfer. Any
-    /// failure reverts both.
+    /// Uses the fast prover's limits, then pays the transfer. Any failure in
+    /// this receipt reverts both.
     #[private]
     #[payable]
     pub fn fin_transfer_fast_callback(
@@ -147,34 +178,81 @@ impl Contract {
             .validate_chain(chain_kind, self.factories.get(&chain_kind).as_ref())
             .unwrap_or_else(|err| env::panic_str(err.to_string().as_str()));
 
-        let storage_cost = self.use_fast_limit(
+        require!(
+            matches!(transfer.recipient, OmniAddress::Near(_)),
+            BridgeError::FastTransferRecipientNotNear.as_ref()
+        );
+
+        let content_hash = content_hash(&transfer);
+        let storage_cost = self.open_advance(
             chain_kind,
             prover_account_id,
             &transfer,
+            content_hash,
             &predecessor_account_id,
         );
 
-        // Not `fin_transfer_callback`: a fast proof must not confirm a transfer.
+        // Not `fin_transfer_callback`: a fast proof must not settle an advance.
         let result = self.finalise_init_transfer(
             transfer,
             storage_deposit_actions,
             predecessor_account_id.clone(),
+            Some(content_hash),
         );
 
-        if !storage_cost.is_zero() {
-            self.update_storage_balance(predecessor_account_id, storage_cost, NO_DEPOSIT);
-        }
+        self.update_storage_balance(predecessor_account_id, storage_cost, NO_DEPOSIT);
 
         result
     }
 
-    /// Releases the limits without a proof, e.g. after a reorg. Unknown ids
-    /// are skipped.
+    /// `fin_transfer_send_tokens_callback` of a fast payout. If the recipient
+    /// refused the tokens, there is no advance any more.
+    #[private]
+    pub fn fast_transfer_send_tokens_callback(
+        &mut self,
+        #[serializer(borsh)] transfer_message: TransferMessage,
+        #[serializer(borsh)] fee_recipient: &AccountId,
+        #[serializer(borsh)] is_ft_transfer_call: bool,
+        #[serializer(borsh)] lock_actions: Vec<LockAction>,
+        #[serializer(borsh)] content_hash: CryptoHash,
+    ) {
+        let transfer_id = transfer_message.get_transfer_id();
+
+        if self.resolve_send_tokens(
+            transfer_message,
+            fee_recipient,
+            is_ft_transfer_call,
+            &lock_actions,
+        ) {
+            if let Some(mut unconfirmed) =
+                self.fast_provers.unconfirmed_transfers.get(&content_hash)
+            {
+                unconfirmed.paid = true;
+                self.fast_provers
+                    .unconfirmed_transfers
+                    .insert(&content_hash, &unconfirmed);
+            }
+        } else {
+            self.remove_advance(&content_hash);
+            self.remove_fast_transfer_id(&transfer_id);
+        }
+    }
+
+    /// Releases the limits without a proof, for transfers a reorg dropped.
+    /// The advances stay open: if such a transfer is proven later after all,
+    /// it is not paid again. Unknown hashes are skipped.
     #[access_control_any(roles(Role::DAO, Role::LimitReleaser))]
-    pub fn release_fast_transfers(&mut self, transfer_ids: Vec<TransferId>) {
-        for transfer_id in transfer_ids {
-            if let Some(unconfirmed) = self.fast_provers.unconfirmed_transfers.get(&transfer_id) {
-                self.release_unconfirmed_transfer(&transfer_id, &unconfirmed);
+    pub fn release_fast_transfers(&mut self, content_hashes: Vec<Base58CryptoHash>) {
+        for content_hash in content_hashes {
+            let content_hash = content_hash.into();
+            if let Some(mut unconfirmed) =
+                self.fast_provers.unconfirmed_transfers.get(&content_hash)
+            {
+                self.release_limit(&unconfirmed);
+                unconfirmed.usd = U128(0);
+                self.fast_provers
+                    .unconfirmed_transfers
+                    .insert(&content_hash, &unconfirmed);
             }
         }
     }
@@ -238,15 +316,17 @@ impl Contract {
     }
 
     /// For the relayer: the first fast prover of `chain_kind` whose limits
-    /// the transfer fits now, or `None` for the secure prover.
+    /// the transfer fits now, or `None` for the secure prover. Only transfers
+    /// to NEAR can use it.
     #[allow(clippy::needless_pass_by_value)]
     pub fn get_fast_prover(
         &self,
         chain_kind: ChainKind,
         token: OmniAddress,
         amount: U128,
+        native_fee: U128,
     ) -> Option<AccountId> {
-        let usd = self.token_usd_value(&token, amount.0)?;
+        let usd = self.transfer_usd_value(chain_kind, &token, amount.0, native_fee.0)?;
         let provers = self.fast_provers.provers.get(&chain_kind)?;
 
         (0..provers.len())
@@ -270,19 +350,22 @@ impl Contract {
         U128(self.fast_in_flight_usd(chain_kind, &prover_account_id))
     }
 
-    pub fn get_unconfirmed_transfer(&self, transfer_id: TransferId) -> Option<UnconfirmedTransfer> {
-        self.fast_provers.unconfirmed_transfers.get(&transfer_id)
+    pub fn get_unconfirmed_transfer(
+        &self,
+        content_hash: Base58CryptoHash,
+    ) -> Option<UnconfirmedTransfer> {
+        self.fast_provers
+            .unconfirmed_transfers
+            .get(&content_hash.into())
     }
 
-    /// Finalised, and confirmed by the secure prover if it went through a
-    /// fast prover. The relayer is done with such a transfer.
-    pub fn is_transfer_confirmed(&self, transfer_id: TransferId) -> bool {
-        self.is_transfer_finalised(transfer_id)
-            && self
-                .fast_provers
-                .unconfirmed_transfers
-                .get(&transfer_id)
-                .is_none()
+    /// The content hash of a transfer paid through a fast prover under this id.
+    /// `None` once the id is finalised: see `is_transfer_finalised`.
+    pub fn get_fast_transfer_hash(&self, transfer_id: TransferId) -> Option<Base58CryptoHash> {
+        self.fast_provers
+            .fast_transfer_ids
+            .get(&transfer_id)
+            .map(|fast| fast.content_hash.into())
     }
 
     pub fn get_unconfirmed_transfers_count(&self) -> u64 {
@@ -296,7 +379,7 @@ impl Contract {
         &self,
         from_index: Option<u64>,
         limit: Option<u64>,
-    ) -> Vec<(TransferId, UnconfirmedTransfer)> {
+    ) -> Vec<(Base58CryptoHash, UnconfirmedTransfer)> {
         let keys = self.fast_provers.unconfirmed_transfers.keys_as_vector();
         let values = self.fast_provers.unconfirmed_transfers.values_as_vector();
         let from = from_index.unwrap_or(0);
@@ -305,7 +388,7 @@ impl Contract {
             .min(keys.len());
 
         (from..to)
-            .filter_map(|index| Some((keys.get(index)?, values.get(index)?)))
+            .filter_map(|index| Some((keys.get(index)?.into(), values.get(index)?)))
             .collect()
     }
 
@@ -313,45 +396,59 @@ impl Contract {
     /// relayer, on top of the deposit `fin_transfer` needs.
     pub fn required_balance_for_fast_transfer(&self) -> NearToken {
         let max_account_id: AccountId = "a".repeat(64).parse().near_expect(BridgeError::Cast);
-        let key_len = borsh::to_vec(&TransferId {
+        let transfer_id = TransferId {
             origin_chain: ChainKind::Eth,
             origin_nonce: u64::MAX,
+        };
+        let hash_len = CryptoHash::default().len();
+        let id_len = borsh::to_vec(&transfer_id)
+            .near_expect(BridgeError::Borsh)
+            .len();
+        let unconfirmed_len = borsh::to_vec(&UnconfirmedTransfer {
+            chain_kind: ChainKind::Eth,
+            transfer_id,
+            prover_account_id: max_account_id.clone(),
+            usd: U128(u128::MAX),
+            paid: false,
+            storage_owner: max_account_id.clone(),
         })
         .near_expect(BridgeError::Borsh)
         .len();
-        let value_len = borsh::to_vec(&UnconfirmedTransfer {
-            chain_kind: ChainKind::Eth,
-            prover_account_id: max_account_id.clone(),
-            usd: U128(u128::MAX),
-            message_hash: CryptoHash::default(),
+        let fast_id_len = borsh::to_vec(&FastTransferId {
+            content_hash: CryptoHash::default(),
             storage_owner: max_account_id,
         })
         .near_expect(BridgeError::Borsh)
         .len();
-        let bytes = u64::try_from(2 * key_len + value_len).near_expect(BridgeError::Cast)
-            + UNCONFIRMED_ENTRY_OVERHEAD_BYTES;
+        let bytes = u64::try_from(2 * hash_len + unconfirmed_len + id_len + fast_id_len)
+            .near_expect(BridgeError::Cast)
+            + UNCONFIRMED_ENTRY_OVERHEAD_BYTES
+            + FAST_TRANSFER_ID_OVERHEAD_BYTES;
 
         env::storage_byte_cost().saturating_mul(bytes.into())
     }
 }
 
 impl Contract {
-    /// Called with a transfer proven by the secure prover. Releases its limit
-    /// if it was finalised through a fast prover. A different message with the
-    /// same id (a reorg) releases nothing. Returns whether it released.
-    pub(crate) fn confirm_fast_transfer(&mut self, transfer: &InitTransferMessage) -> bool {
-        let transfer_id = transfer_id_of(transfer);
-        let Some(unconfirmed) = self.fast_provers.unconfirmed_transfers.get(&transfer_id) else {
+    /// Called with a transfer proven by the secure prover, after its id is
+    /// marked as finalised. If a transfer with this content was already paid
+    /// through a fast prover, under any id, settles that advance and returns
+    /// `true`: the transfer must not be paid again.
+    pub(crate) fn settle_advance(&mut self, transfer: &InitTransferMessage) -> bool {
+        let content_hash = content_hash(transfer);
+        let Some(unconfirmed) = self.fast_provers.unconfirmed_transfers.get(&content_hash) else {
             return false;
         };
-        if unconfirmed.message_hash != message_hash(transfer) {
-            return false;
-        }
+        require!(
+            unconfirmed.paid,
+            BridgeError::FastTransferInProgress.as_ref()
+        );
 
-        self.release_unconfirmed_transfer(&transfer_id, &unconfirmed);
+        self.remove_advance(&content_hash);
         env::log_str(
             &OmniBridgeEvent::FastTransferConfirmedEvent {
-                transfer_id,
+                transfer_id: transfer_id_of(transfer),
+                fast_transfer_id: unconfirmed.transfer_id,
                 prover_account_id: unconfirmed.prover_account_id,
                 usd: unconfirmed.usd,
             }
@@ -360,13 +457,36 @@ impl Contract {
         true
     }
 
-    /// Uses the limits of the fast prover for `transfer` and records it as
-    /// unconfirmed. Returns the storage cost of the new entry.
-    fn use_fast_limit(
+    /// Called with a transfer proven by the secure prover: its id needs no fast
+    /// record any more. Logs an event if the fast prover saw another transfer
+    /// under this id, which means a reorg.
+    pub(crate) fn close_fast_transfer_id(&mut self, transfer: &InitTransferMessage) {
+        let transfer_id = transfer_id_of(transfer);
+        let Some(fast) = self.remove_fast_transfer_id(&transfer_id) else {
+            return;
+        };
+
+        let content_hash = content_hash(transfer);
+        if fast.content_hash != content_hash {
+            env::log_str(
+                &OmniBridgeEvent::FastTransferReorgedEvent {
+                    transfer_id,
+                    fast_content_hash: fast.content_hash.into(),
+                    content_hash: content_hash.into(),
+                }
+                .to_log_string(),
+            );
+        }
+    }
+
+    /// Uses the limits of the fast prover for `transfer` and records the
+    /// advance. Returns the storage cost.
+    fn open_advance(
         &mut self,
         chain_kind: ChainKind,
         prover_account_id: AccountId,
         transfer: &InitTransferMessage,
+        content_hash: CryptoHash,
         storage_owner: &AccountId,
     ) -> NearToken {
         let index = self
@@ -374,18 +494,33 @@ impl Contract {
             .near_expect(BridgeError::FastProverNotRegistered);
 
         let transfer_id = transfer_id_of(transfer);
-        let message_hash = message_hash(transfer);
-        if let Some(unconfirmed) = self.fast_provers.unconfirmed_transfers.get(&transfer_id) {
-            // A retry after a failed finalisation: already counted.
-            require!(
-                unconfirmed.message_hash == message_hash,
-                BridgeError::UnconfirmedTransferMismatch.as_ref()
-            );
-            return NearToken::from_yoctonear(0);
-        }
+        require!(
+            !self.is_transfer_finalised(transfer_id),
+            BridgeError::TransferAlreadyFinalised.as_ref()
+        );
+        require!(
+            self.fast_provers
+                .fast_transfer_ids
+                .get(&transfer_id)
+                .is_none(),
+            BridgeError::FastTransferAlreadyPaid.as_ref()
+        );
+        // Either an equal transfer or, after a reorg, this one with a new nonce.
+        require!(
+            self.fast_provers
+                .unconfirmed_transfers
+                .get(&content_hash)
+                .is_none(),
+            BridgeError::FastTransferSameContentUnconfirmed.as_ref()
+        );
 
         let usd = self
-            .token_usd_value(&transfer.token, transfer.amount.0)
+            .transfer_usd_value(
+                chain_kind,
+                &transfer.token,
+                transfer.amount.0,
+                transfer.fee.native_fee.0,
+            )
             .near_expect(BridgeError::TokenPriceNotSet);
         require!(
             self.fast_limit_fits(chain_kind, index, usd),
@@ -401,12 +536,21 @@ impl Contract {
 
         let storage_usage = env::storage_usage();
         self.fast_provers.unconfirmed_transfers.insert(
-            &transfer_id,
+            &content_hash,
             &UnconfirmedTransfer {
                 chain_kind,
+                transfer_id,
                 prover_account_id: key.1,
                 usd: U128(usd),
-                message_hash,
+                // Only `ft_transfer_call` can be refused.
+                paid: transfer.msg.is_empty(),
+                storage_owner: storage_owner.clone(),
+            },
+        );
+        self.fast_provers.fast_transfer_ids.insert(
+            &transfer_id,
+            &FastTransferId {
+                content_hash,
                 storage_owner: storage_owner.clone(),
             },
         );
@@ -414,11 +558,7 @@ impl Contract {
             .saturating_mul(env::storage_usage().saturating_sub(storage_usage).into())
     }
 
-    fn release_unconfirmed_transfer(
-        &mut self,
-        transfer_id: &TransferId,
-        unconfirmed: &UnconfirmedTransfer,
-    ) {
+    fn release_limit(&mut self, unconfirmed: &UnconfirmedTransfer) {
         let key = (
             unconfirmed.chain_kind,
             unconfirmed.prover_account_id.clone(),
@@ -430,16 +570,32 @@ impl Contract {
             .unwrap_or(0)
             .saturating_sub(unconfirmed.usd.0);
         self.fast_provers.in_flight_usd.insert(&key, &in_flight);
+    }
 
+    fn remove_advance(&mut self, content_hash: &CryptoHash) {
         let storage_usage = env::storage_usage();
-        self.fast_provers.unconfirmed_transfers.remove(transfer_id);
-        let refund = env::storage_byte_cost()
-            .saturating_mul(storage_usage.saturating_sub(env::storage_usage()).into());
+        let Some(unconfirmed) = self.fast_provers.unconfirmed_transfers.remove(content_hash) else {
+            return;
+        };
+        self.refund_storage(&unconfirmed.storage_owner, storage_usage);
+        self.release_limit(&unconfirmed);
+    }
 
-        if let Some(mut storage) = self.accounts_balances.get(&unconfirmed.storage_owner) {
+    fn remove_fast_transfer_id(&mut self, transfer_id: &TransferId) -> Option<FastTransferId> {
+        let storage_usage = env::storage_usage();
+        let fast = self.fast_provers.fast_transfer_ids.remove(transfer_id)?;
+        self.refund_storage(&fast.storage_owner, storage_usage);
+        Some(fast)
+    }
+
+    /// Returns the cost of the storage freed since `usage_before`.
+    fn refund_storage(&mut self, storage_owner: &AccountId, usage_before: u64) {
+        let refund = env::storage_byte_cost()
+            .saturating_mul(usage_before.saturating_sub(env::storage_usage()).into());
+
+        if let Some(mut storage) = self.accounts_balances.get(storage_owner) {
             storage.available = storage.available.saturating_add(refund);
-            self.accounts_balances
-                .insert(&unconfirmed.storage_owner, &storage);
+            self.accounts_balances.insert(storage_owner, &storage);
         }
     }
 
@@ -477,6 +633,23 @@ impl Contract {
         true
     }
 
+    /// Everything the bridge pays out: the amount, which includes the token fee,
+    /// and the native fee. `None` if a price is missing.
+    fn transfer_usd_value(
+        &self,
+        chain_kind: ChainKind,
+        token: &OmniAddress,
+        amount: u128,
+        native_fee: u128,
+    ) -> Option<u128> {
+        let usd = self.token_usd_value(token, amount)?;
+        if native_fee == 0 {
+            return Some(usd);
+        }
+        let native_token = get_native_token_address(chain_kind).ok()?;
+        Some(usd.saturating_add(self.token_usd_value(&native_token, native_fee)?))
+    }
+
     fn token_usd_value(&self, token: &OmniAddress, amount: u128) -> Option<u128> {
         self.fast_provers
             .token_prices
@@ -492,8 +665,25 @@ pub(crate) fn transfer_id_of(transfer: &InitTransferMessage) -> TransferId {
     }
 }
 
-fn message_hash(transfer: &InitTransferMessage) -> CryptoHash {
-    env::sha256_array(borsh::to_vec(transfer).near_expect(BridgeError::Borsh))
+/// Hash of the transfer without its nonce. Not unique: it only matches a fast
+/// payout with a deposit. `emitter_address` is left out because it is always the
+/// chain's factory. The fields are listed so that a new one is not missed.
+pub(crate) fn content_hash(transfer: &InitTransferMessage) -> CryptoHash {
+    let InitTransferMessage {
+        origin_nonce: _,
+        token,
+        amount,
+        recipient,
+        fee: Fee { fee, native_fee },
+        sender,
+        msg,
+        emitter_address: _,
+    } = transfer;
+
+    env::sha256_array(
+        borsh::to_vec(&(token, amount, recipient, fee, native_fee, sender, msg))
+            .near_expect(BridgeError::Borsh),
+    )
 }
 
 fn assert_valid_fast_provers(provers: &[FastProverConfig]) {
