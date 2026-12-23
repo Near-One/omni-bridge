@@ -39,6 +39,7 @@ use strum::IntoEnumIterator;
 use token_lock::LockAction;
 
 mod btc;
+mod fast_prover;
 mod migrate;
 mod storage;
 mod token_lock;
@@ -101,6 +102,9 @@ enum StorageKey {
     LockedTokens,
     DeployedTokensV2,
     _Relayers,
+    FastProvers,
+    FastLimits,
+    FastAdvances,
 }
 
 #[derive(AccessControlRole, Deserialize, Serialize, Copy, Clone)]
@@ -121,6 +125,7 @@ pub enum Role {
     RelayerManager,
     UnpauseManager,
     TokenDeployer,
+    FastTransferPauser,
 }
 
 #[ext_contract(ext_token)]
@@ -241,6 +246,7 @@ pub struct Contract {
     pub utxo_chain_connectors: HashMap<ChainKind, UTXOChainConfig>,
     pub migrated_tokens: LookupMap<AccountId, AccountId>,
     pub locked_tokens: LookupMap<(ChainKind, AccountId), u128>,
+    pub fast_provers: fast_prover::FastProvers,
 }
 
 #[trusted_relayer(
@@ -305,6 +311,7 @@ impl Contract {
             utxo_chain_connectors: HashMap::new(),
             migrated_tokens: LookupMap::new(StorageKey::MigratedTokens),
             locked_tokens: LookupMap::new(StorageKey::LockedTokens),
+            fast_provers: fast_prover::FastProvers::new(),
         };
 
         contract.acl_init_super_admin(near_sdk::env::predecessor_account_id());
@@ -675,24 +682,14 @@ impl Contract {
             .validate_chain(chain_kind, self.factories.get(&chain_kind).as_ref())
             .unwrap_or_else(|err| env::panic_str(err.to_string().as_str()));
 
-        let decimals = self
-            .token_decimals
-            .get(&init_transfer.token)
-            .near_expect(BridgeError::TokenDecimalsNotFound);
+        let transfer_message = self.build_transfer_message(init_transfer);
+        let destination_nonce = transfer_message.destination_nonce;
 
-        let destination_nonce =
-            self.get_next_destination_nonce(init_transfer.recipient.get_chain());
-        let transfer_message = TransferMessage {
-            origin_nonce: init_transfer.origin_nonce,
-            token: init_transfer.token,
-            amount: Self::denormalize_amount(init_transfer.amount.0, decimals).into(),
-            recipient: init_transfer.recipient,
-            fee: Self::denormalize_fee(&init_transfer.fee, decimals),
-            sender: init_transfer.sender,
-            msg: init_transfer.msg,
-            destination_nonce,
-            origin_transfer_id: None,
-        };
+        if self.confirm_advance(&transfer_message) {
+            Self::refund(predecessor_account_id, env::attached_deposit());
+            env::log_str(&OmniBridgeEvent::FinTransferEvent { transfer_message }.to_log_string());
+            return PromiseOrValue::Value(0);
+        }
 
         if let OmniAddress::Near(recipient) = transfer_message.recipient.clone() {
             self.process_fin_transfer_to_near(
@@ -700,6 +697,7 @@ impl Contract {
                 &predecessor_account_id,
                 transfer_message,
                 storage_deposit_actions,
+                false,
             )
             .into()
         } else {
@@ -1409,53 +1407,16 @@ impl Contract {
         #[serializer(borsh)] storage_owner: &AccountId,
         #[serializer(borsh)] lock_actions: Vec<LockAction>,
     ) {
-        let token = self.get_token_id(&transfer_message.token);
+        let refused = Self::is_refund_required(is_ft_transfer_call);
+        self.resolve_send_tokens(&transfer_message, fee_recipient, refused, &lock_actions);
 
-        if Self::is_refund_required(is_ft_transfer_call) {
-            self.burn_tokens_if_needed(
-                token.clone(),
-                U128(
-                    transfer_message
-                        .amount_without_fee()
-                        .near_expect(BridgeError::InvalidFee),
-                ),
-            );
-
-            self.revert_lock_actions(&lock_actions);
-
+        let event = if refused {
             self.remove_fin_transfer(&transfer_message.get_transfer_id(), storage_owner);
-
-            env::log_str(
-                &OmniBridgeEvent::FailedFinTransferEvent { transfer_message }.to_log_string(),
-            );
+            OmniBridgeEvent::FailedFinTransferEvent { transfer_message }
         } else {
-            // Send fee to the fee recipient
-            if transfer_message.fee.fee.0 > 0 {
-                if self.is_deployed_token(&token) {
-                    ext_token::ext(token)
-                        .with_static_gas(MINT_TOKEN_GAS)
-                        .mint(fee_recipient.clone(), transfer_message.fee.fee, None)
-                        .detach();
-                } else {
-                    ext_token::ext(token)
-                        .with_attached_deposit(ONE_YOCTO)
-                        .with_static_gas(FT_TRANSFER_GAS)
-                        .ft_transfer(fee_recipient.clone(), transfer_message.fee.fee, None)
-                        .detach();
-                }
-            }
-
-            if transfer_message.fee.native_fee.0 > 0 {
-                let native_token_id = self.get_native_token_id(transfer_message.get_origin_chain());
-
-                ext_token::ext(native_token_id)
-                    .with_static_gas(MINT_TOKEN_GAS)
-                    .mint(fee_recipient.clone(), transfer_message.fee.native_fee, None)
-                    .detach();
-            }
-
-            env::log_str(&OmniBridgeEvent::FinTransferEvent { transfer_message }.to_log_string());
-        }
+            OmniBridgeEvent::FinTransferEvent { transfer_message }
+        };
+        env::log_str(&event.to_log_string());
     }
 
     #[access_control_any(roles(Role::DAO))]
@@ -1583,6 +1544,7 @@ impl Contract {
         predecessor_account_id: &AccountId,
         transfer_message: TransferMessage,
         storage_deposit_actions: &Vec<StorageDepositAction>,
+        is_fast: bool,
     ) -> Promise {
         let mut required_balance = self.add_fin_transfer(&transfer_message.get_transfer_id());
 
@@ -1660,17 +1622,27 @@ impl Contract {
             ),
             &msg,
         )
-        .then(
-            Self::ext(env::current_account_id())
-                .with_static_gas(SEND_TOKENS_CALLBACK_GAS)
-                .fin_transfer_send_tokens_callback(
+        .then({
+            let callback =
+                Self::ext(env::current_account_id()).with_static_gas(SEND_TOKENS_CALLBACK_GAS);
+            if is_fast {
+                callback.fast_transfer_send_tokens_callback(
+                    transfer_message,
+                    &fee_recipient,
+                    !msg.is_empty(),
+                    predecessor_account_id,
+                    &lock_actions,
+                )
+            } else {
+                callback.fin_transfer_send_tokens_callback(
                     transfer_message,
                     &fee_recipient,
                     !msg.is_empty(),
                     predecessor_account_id,
                     lock_actions,
-                ),
-        )
+                )
+            }
+        })
     }
 
     fn process_fin_transfer_to_other_chain(
@@ -1937,6 +1909,78 @@ impl Contract {
         if let Some(mut storage) = self.accounts_balances.get(storage_owner) {
             storage.available = storage.available.saturating_add(refund);
             self.accounts_balances.insert(storage_owner, &storage);
+        }
+    }
+
+    /// Handles the result of `send_tokens`: pays the fees, or burns the returned
+    /// tokens and reverts the locks if the recipient refused them.
+    fn resolve_send_tokens(
+        &mut self,
+        transfer_message: &TransferMessage,
+        fee_recipient: &AccountId,
+        refused: bool,
+        lock_actions: &[LockAction],
+    ) {
+        let token = self.get_token_id(&transfer_message.token);
+
+        if refused {
+            self.burn_tokens_if_needed(
+                token.clone(),
+                U128(
+                    transfer_message
+                        .amount_without_fee()
+                        .near_expect(BridgeError::InvalidFee),
+                ),
+            );
+
+            self.revert_lock_actions(lock_actions);
+        } else {
+            // Send fee to the fee recipient
+            if transfer_message.fee.fee.0 > 0 {
+                if self.is_deployed_token(&token) {
+                    ext_token::ext(token)
+                        .with_static_gas(MINT_TOKEN_GAS)
+                        .mint(fee_recipient.clone(), transfer_message.fee.fee, None)
+                        .detach();
+                } else {
+                    ext_token::ext(token)
+                        .with_attached_deposit(ONE_YOCTO)
+                        .with_static_gas(FT_TRANSFER_GAS)
+                        .ft_transfer(fee_recipient.clone(), transfer_message.fee.fee, None)
+                        .detach();
+                }
+            }
+
+            if transfer_message.fee.native_fee.0 > 0 {
+                let native_token_id = self.get_native_token_id(transfer_message.get_origin_chain());
+
+                ext_token::ext(native_token_id)
+                    .with_static_gas(MINT_TOKEN_GAS)
+                    .mint(fee_recipient.clone(), transfer_message.fee.native_fee, None)
+                    .detach();
+            }
+        }
+    }
+
+    /// Takes the next destination nonce, which is always 0 for NEAR.
+    fn build_transfer_message(&mut self, init_transfer: InitTransferMessage) -> TransferMessage {
+        let decimals = self
+            .token_decimals
+            .get(&init_transfer.token)
+            .near_expect(BridgeError::TokenDecimalsNotFound);
+
+        let destination_nonce =
+            self.get_next_destination_nonce(init_transfer.recipient.get_chain());
+        TransferMessage {
+            origin_nonce: init_transfer.origin_nonce,
+            token: init_transfer.token,
+            amount: Self::denormalize_amount(init_transfer.amount.0, decimals).into(),
+            recipient: init_transfer.recipient,
+            fee: Self::denormalize_fee(&init_transfer.fee, decimals),
+            sender: init_transfer.sender,
+            msg: init_transfer.msg,
+            destination_nonce,
+            origin_transfer_id: None,
         }
     }
 

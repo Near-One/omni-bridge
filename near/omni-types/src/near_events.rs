@@ -55,6 +55,11 @@ pub enum OmniBridgeEvent {
         old_token_id: AccountId,
         new_token_id: AccountId,
     },
+    /// Paid through a fast prover. `FinTransferEvent` follows when the secure prover
+    /// confirms it, with another nonce if a reorg changed it.
+    FastFinTransferEvent {
+        transfer_message: TransferMessage,
+    },
 }
 
 impl OmniBridgeEvent {

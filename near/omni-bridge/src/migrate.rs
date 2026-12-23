@@ -65,6 +65,7 @@ impl Contract {
                 utxo_chain_connectors: old_state.utxo_chain_connectors,
                 migrated_tokens: old_state.migrated_tokens,
                 locked_tokens: old_state.locked_tokens,
+                fast_provers: crate::fast_prover::FastProvers::new(),
             }
         } else {
             env::panic_str("Old state not found. Migration is not needed.")
