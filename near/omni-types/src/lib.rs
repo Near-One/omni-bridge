@@ -509,7 +509,52 @@ impl<'de> Deserialize<'de> for OmniAddress {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum BridgeOnTransferMsg {
     InitTransfer(InitTransferMsg),
+    UtxoFinTransfer(UtxoFinTransferMsg),
     SwapMigratedToken,
+}
+
+/// Legacy UTXO deposit msg, still sent by older clients via UTXO connectors.
+/// Handled as a plain [`InitTransferMsg`]; `utxo_id` is ignored.
+#[near(serializers=[borsh, json])]
+#[derive(Debug, Clone)]
+pub struct UtxoFinTransferMsg {
+    /// Any string is accepted; a value that is not `tx_hash@vout` is kept as `tx_hash`.
+    #[serde(deserialize_with = "deserialize_utxo_id_lossy")]
+    pub utxo_id: UtxoId,
+    pub recipient: OmniAddress,
+    pub relayer_fee: U128,
+    pub msg: String,
+}
+
+fn deserialize_utxo_id_lossy<'de, D>(deserializer: D) -> Result<UtxoId, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let utxo_id = String::deserialize(deserializer)?;
+    Ok(utxo_id.parse().unwrap_or(UtxoId {
+        tx_hash: utxo_id,
+        vout: 0,
+    }))
+}
+
+impl TryFrom<UtxoFinTransferMsg> for InitTransferMsg {
+    type Error = TypesError;
+
+    fn try_from(value: UtxoFinTransferMsg) -> Result<Self, Self::Error> {
+        let msg = if value.msg.is_empty() {
+            None
+        } else {
+            Some(BoundedString::new(value.msg)?)
+        };
+
+        Ok(Self {
+            recipient: value.recipient,
+            fee: value.relayer_fee,
+            native_token_fee: U128(0),
+            msg,
+            external_id: None,
+        })
+    }
 }
 
 /// Maximum byte length for `InitTransferMsg::msg` — caps the user-supplied hook payload
