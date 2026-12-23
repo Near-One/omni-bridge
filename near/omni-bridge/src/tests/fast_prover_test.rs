@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use near_contract_standards::storage_management::StorageBalance;
 use near_plugins::{AccessControllable, Pausable};
 use near_sdk::json_types::{Base58CryptoHash, U128};
-use near_sdk::test_utils::VMContextBuilder;
+use near_sdk::test_utils::{get_logs, VMContextBuilder};
 use near_sdk::{
     borsh, serde_json, test_vm_config, testing_env, AccountId, NearToken, PromiseOrValue,
     PromiseResult, RuntimeFeesConfig,
@@ -262,7 +262,7 @@ fn unlocked(message: &InitTransferMessage) -> Vec<LockAction> {
     }]
 }
 
-/// The result of `ft_transfer_call` of a fast payout.
+/// The callback of a fast payout. `used` matters only for `ft_transfer_call`.
 pub(super) fn resolve_fast_call(
     contract: &mut Contract,
     message: &InitTransferMessage,
@@ -272,13 +272,13 @@ pub(super) fn resolve_fast_call(
     contract.fast_transfer_send_tokens_callback(
         transfer_message(message),
         &account(RELAYER),
-        true,
+        !message.msg.is_empty(),
         unlocked(message),
         content_hash(message),
     );
 }
 
-/// The result of `ft_transfer_call` of a payout through the secure prover.
+/// The callback of a payout through the secure prover.
 pub(super) fn resolve_secure_call(
     contract: &mut Contract,
     message: &InitTransferMessage,
@@ -288,7 +288,7 @@ pub(super) fn resolve_secure_call(
     contract.fin_transfer_send_tokens_callback(
         transfer_message(message),
         &account(RELAYER),
-        true,
+        !message.msg.is_empty(),
         &account(RELAYER),
         unlocked(message),
     );
@@ -466,18 +466,6 @@ fn reordered_transfers_are_paid_once_if_one_was_fast() {
 }
 
 #[test]
-fn reordered_transfers_are_paid_once_in_the_other_order_of_proofs() {
-    let mut contract = contract();
-    let _ = fin_fast(&mut contract, "fast", 1, 60);
-
-    secure_pays(&mut contract, message(1, 70));
-    secure_settles(&mut contract, message(2, 60));
-
-    assert_eq!(paid_out(&contract), 130);
-    assert_eq!(in_flight(&contract, "fast"), 0);
-}
-
-#[test]
 fn reordered_transfers_are_paid_once_if_both_were_fast() {
     let mut contract = contract();
     let _ = fin_fast(&mut contract, "fast", 1, 60);
@@ -513,15 +501,105 @@ fn repeated_secure_proof_does_not_settle_another_advance() {
     let _ = secure(&mut contract, message(1, 60));
 }
 
+/// The same event parsed differently, or the amount changed by a reorg.
 #[test]
-fn secure_proof_of_other_content_keeps_the_advance() {
+#[should_panic(expected = "ERR_FAST_TRANSFER_CONFLICT")]
+fn secure_proof_of_other_content_under_a_fast_id_is_not_paid() {
+    let mut contract = contract();
+    let _ = fin_fast(&mut contract, "fast", 1, 60);
+    let _ = secure(&mut contract, message(1, 59));
+}
+
+#[test]
+fn dao_finalises_a_conflicting_id_without_a_payout() {
     let mut contract = contract();
     let _ = fin_fast(&mut contract, "fast", 1, 60);
 
-    secure_pays(&mut contract, message(1, 59));
+    // `fin_transfer_as_dao` calls the same callback, with the message that the
+    // fast prover saw.
+    secure_settles(&mut contract, message(1, 60));
 
-    assert_eq!(in_flight(&contract, "fast"), 60);
+    assert_eq!(paid_out(&contract), 60);
+    assert_eq!(in_flight(&contract, "fast"), 0);
+}
+
+#[test]
+fn conflicting_transfer_is_paid_after_the_lost_one_is_released() {
+    let mut contract = contract();
+    let _ = fin_fast(&mut contract, "fast", 1, 60);
+
+    // The reorg dropped 60, and 70 took its nonce.
+    set_env(DAO, NearToken::from_yoctonear(0), vec![]);
+    contract.release_fast_transfers(vec![hash(&message(1, 60))]);
+
+    secure_pays(&mut contract, message(1, 70));
+    assert_eq!(event_names(), vec!["FastTransferReorgedEvent"]);
     assert_eq!(contract.get_unconfirmed_transfers_count(), 1);
+}
+
+#[test]
+fn later_payout_of_the_same_content_is_not_a_conflict() {
+    let mut contract = contract();
+    let _ = fin_fast(&mut contract, "fast", 1, 60);
+    secure_settles(&mut contract, message(2, 60));
+    let _ = fin_fast(&mut contract, "fast", 3, 60);
+
+    // Id 1 still has the fast record of 60, but its payout is settled.
+    secure_pays(&mut contract, message(1, 70));
+}
+
+/// The names of the bridge events since the last `set_env`.
+fn event_names() -> Vec<String> {
+    get_logs()
+        .iter()
+        .filter_map(|log| serde_json::from_str::<serde_json::Value>(log).ok())
+        .filter_map(|event| Some(event.as_object()?.keys().next()?.clone()))
+        .collect()
+}
+
+#[test]
+fn events_of_a_settled_fast_transfer() {
+    let mut contract = contract();
+    let transfer = message_with_msg(1, 60);
+
+    let _ = fin_fast_message(&mut contract, "fast", transfer.clone());
+    assert!(event_names().is_empty());
+    resolve_fast_call(&mut contract, &transfer, 60);
+    assert_eq!(event_names(), vec!["FastFinTransferEvent"]);
+
+    // The final event has the final nonce.
+    secure_settles(&mut contract, message_with_msg(2, 60));
+    assert_eq!(
+        event_names(),
+        vec!["FastTransferConfirmedEvent", "FinTransferEvent"]
+    );
+    let event: serde_json::Value = serde_json::from_str(&get_logs()[1]).unwrap();
+    assert_eq!(
+        event["FinTransferEvent"]["transfer_message"],
+        serde_json::to_value(transfer_message(&message_with_msg(2, 60))).unwrap()
+    );
+}
+
+#[test]
+fn events_of_a_refused_fast_transfer() {
+    let mut contract = contract();
+    let transfer = message_with_msg(1, 60);
+    let _ = fin_fast_message(&mut contract, "fast", transfer.clone());
+    resolve_fast_call(&mut contract, &transfer, 0);
+    assert_eq!(event_names(), vec!["FailedFastFinTransferEvent"]);
+}
+
+#[test]
+fn events_of_a_secure_transfer_are_unchanged() {
+    let mut contract = contract();
+    let transfer = message_with_msg(1, 60);
+    secure_pays(&mut contract, transfer.clone());
+    resolve_secure_call(&mut contract, &transfer, 0);
+    assert_eq!(event_names(), vec!["FailedFinTransferEvent"]);
+
+    secure_pays(&mut contract, transfer.clone());
+    resolve_secure_call(&mut contract, &transfer, 60);
+    assert_eq!(event_names(), vec!["FinTransferEvent"]);
 }
 
 #[test]
@@ -585,6 +663,7 @@ fn release_fast_transfers_frees_the_limit_but_keeps_the_advance() {
         hash(&message(1, 60)),
         hash(&message(3, 1)),
     ]);
+    assert_eq!(event_names(), vec!["FastTransferReleasedEvent"]);
 
     assert_eq!(in_flight(&contract, "fast"), 0);
     assert_eq!(in_flight(&contract, "safe"), 100);

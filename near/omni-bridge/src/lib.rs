@@ -687,11 +687,10 @@ impl Contract {
             .validate_chain(chain_kind, self.factories.get(&chain_kind).as_ref())
             .unwrap_or_else(|err| env::panic_str(err.to_string().as_str()));
 
-        self.close_fast_transfer_id(&init_transfer);
-
         // Already paid through a fast prover, maybe under another nonce: only
         // finalise the id. A finalised id panics here and settles nothing.
         if self.settle_advance(&init_transfer) {
+            self.close_fast_transfer_id(&init_transfer);
             let required_balance =
                 self.add_fin_transfer(&fast_prover::transfer_id_of(&init_transfer));
             self.update_storage_balance(
@@ -699,8 +698,17 @@ impl Contract {
                 required_balance,
                 env::attached_deposit(),
             );
+            env::log_str(
+                &OmniBridgeEvent::FinTransferEvent {
+                    transfer_message: self.build_transfer_message(init_transfer),
+                }
+                .to_log_string(),
+            );
             return PromiseOrValue::Value(0);
         }
+
+        self.assert_no_fast_transfer_conflict(&fast_prover::transfer_id_of(&init_transfer));
+        self.close_fast_transfer_id(&init_transfer);
 
         self.finalise_init_transfer(
             init_transfer,
@@ -1415,7 +1423,14 @@ impl Contract {
         if refused {
             self.remove_fin_transfer(&transfer_message.get_transfer_id(), storage_owner);
         }
-        self.resolve_send_tokens(transfer_message, fee_recipient, refused, &lock_actions);
+        self.resolve_send_tokens(&transfer_message, fee_recipient, refused, &lock_actions);
+
+        let event = if refused {
+            OmniBridgeEvent::FailedFinTransferEvent { transfer_message }
+        } else {
+            OmniBridgeEvent::FinTransferEvent { transfer_message }
+        };
+        env::log_str(&event.to_log_string());
     }
 
     #[access_control_any(roles(Role::DAO))]
@@ -1921,7 +1936,7 @@ impl Contract {
     /// tokens and reverts the locks if the recipient refused them.
     fn resolve_send_tokens(
         &mut self,
-        transfer_message: TransferMessage,
+        transfer_message: &TransferMessage,
         fee_recipient: &AccountId,
         refused: bool,
         lock_actions: &[LockAction],
@@ -1939,10 +1954,6 @@ impl Contract {
             );
 
             self.revert_lock_actions(lock_actions);
-
-            env::log_str(
-                &OmniBridgeEvent::FailedFinTransferEvent { transfer_message }.to_log_string(),
-            );
         } else {
             // Send fee to the fee recipient
             if transfer_message.fee.fee.0 > 0 {
@@ -1968,8 +1979,6 @@ impl Contract {
                     .mint(fee_recipient.clone(), transfer_message.fee.native_fee, None)
                     .detach();
             }
-
-            env::log_str(&OmniBridgeEvent::FinTransferEvent { transfer_message }.to_log_string());
         }
     }
 

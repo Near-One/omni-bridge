@@ -14,6 +14,12 @@
 //! At most one advance per content is open, so equal transfers wait for the
 //! secure prover, and the number of payouts matches the number of deposits.
 //!
+//! If the secure prover proves another transfer under the id of an open advance,
+//! the bridge does not pay it yet. Either a reorg moved the paid transfer to
+//! another nonce, and its proof will settle the advance, or this is the paid
+//! transfer with changed content (a reorg, or provers that parse the event
+//! differently), and paying it would be a double spend.
+//!
 //! Only transfers to NEAR: for other chains `pending_transfers` is keyed by the
 //! nonce too.
 
@@ -80,6 +86,8 @@ pub struct UnconfirmedTransfer {
     pub prover_account_id: AccountId,
     /// Counted in the limits. Zero after `release_fast_transfers`.
     pub usd: U128,
+    /// The deposit is considered lost: see `release_fast_transfers`.
+    pub released: bool,
     /// `false` while the outcome of `ft_transfer_call` is unknown. Such an
     /// advance cannot be settled yet: the recipient may still refuse the tokens.
     pub paid: bool,
@@ -323,22 +331,39 @@ impl Contract {
         self.fast_provers.paused_chains.iter().copied().collect()
     }
 
-    /// Releases the limits without a proof, for transfers a reorg dropped.
+    /// Releases the limits without a proof, for transfers a reorg dropped. Another
+    /// transfer under the same id can then be paid. So first check that it is not
+    /// the same deposit with changed content: finalise that one without a payout by
+    /// `fin_transfer_as_dao` with the message the fast prover saw.
+    ///
     /// The advances stay open: if such a transfer is proven later after all,
-    /// it is not paid again. Unknown hashes are skipped.
+    /// it is not paid again. Unknown and released hashes are skipped.
     #[access_control_any(roles(Role::DAO, Role::LimitReleaser))]
     pub fn release_fast_transfers(&mut self, content_hashes: Vec<Base58CryptoHash>) {
         for content_hash in content_hashes {
-            let content_hash = content_hash.into();
-            if let Some(mut unconfirmed) =
-                self.fast_provers.unconfirmed_transfers.get(&content_hash)
-            {
-                self.release_limit(&unconfirmed);
-                unconfirmed.usd = U128(0);
-                self.fast_provers
-                    .unconfirmed_transfers
-                    .insert(&content_hash, &unconfirmed);
+            let hash = content_hash.into();
+            let Some(mut unconfirmed) = self.fast_provers.unconfirmed_transfers.get(&hash) else {
+                continue;
+            };
+            if unconfirmed.released {
+                continue;
             }
+
+            self.release_limit(&unconfirmed);
+            env::log_str(
+                &OmniBridgeEvent::FastTransferReleasedEvent {
+                    fast_transfer_id: unconfirmed.transfer_id,
+                    content_hash,
+                    prover_account_id: unconfirmed.prover_account_id.clone(),
+                    usd: unconfirmed.usd,
+                }
+                .to_log_string(),
+            );
+            unconfirmed.usd = U128(0);
+            unconfirmed.released = true;
+            self.fast_provers
+                .unconfirmed_transfers
+                .insert(&hash, &unconfirmed);
         }
     }
 
@@ -498,6 +523,7 @@ impl Contract {
             transfer_id,
             prover_account_id: max_account_id.clone(),
             usd: U128(u128::MAX),
+            released: false,
             paid: false,
             storage_owner: max_account_id.clone(),
         })
@@ -538,12 +564,34 @@ impl Contract {
             &OmniBridgeEvent::FastTransferConfirmedEvent {
                 transfer_id: transfer_id_of(transfer),
                 fast_transfer_id: unconfirmed.transfer_id,
+                content_hash: content_hash.into(),
                 prover_account_id: unconfirmed.prover_account_id,
                 usd: unconfirmed.usd,
             }
             .to_log_string(),
         );
         true
+    }
+
+    /// Called before a payout through the secure prover: panics if a fast prover
+    /// paid other content under this id and that advance is still open.
+    pub(crate) fn assert_no_fast_transfer_conflict(&self, transfer_id: &TransferId) {
+        let advance = self
+            .fast_provers
+            .fast_transfer_ids
+            .get(transfer_id)
+            .and_then(|fast| {
+                self.fast_provers
+                    .unconfirmed_transfers
+                    .get(&fast.content_hash)
+            });
+        if let Some(advance) = advance {
+            // With another id it is a later payout of the same content.
+            require!(
+                advance.released || advance.transfer_id != *transfer_id,
+                BridgeError::FastTransferConflict.as_ref()
+            );
+        }
     }
 
     /// Called with a transfer proven by the secure prover: its id needs no fast
@@ -631,6 +679,7 @@ impl Contract {
                 transfer_id,
                 prover_account_id: key.1,
                 usd: U128(usd),
+                released: false,
                 // Only `ft_transfer_call` can be refused.
                 paid: transfer.msg.is_empty(),
                 storage_owner: storage_owner.clone(),
@@ -698,19 +747,39 @@ impl Contract {
         lock_actions: &[LockAction],
         content_hash: &CryptoHash,
     ) {
+        self.resolve_send_tokens(&transfer_message, fee_recipient, refused, lock_actions);
+
         if refused {
             self.remove_advance(content_hash);
             self.remove_fast_transfer_id(&transfer_message.get_transfer_id());
-        } else if let Some(mut unconfirmed) =
-            self.fast_provers.unconfirmed_transfers.get(content_hash)
-        {
-            unconfirmed.paid = true;
-            self.fast_provers
-                .unconfirmed_transfers
-                .insert(content_hash, &unconfirmed);
+            env::log_str(
+                &OmniBridgeEvent::FailedFastFinTransferEvent {
+                    transfer_message,
+                    content_hash: (*content_hash).into(),
+                }
+                .to_log_string(),
+            );
+            return;
         }
 
-        self.resolve_send_tokens(transfer_message, fee_recipient, refused, lock_actions);
+        // Settled already if it was not an `ft_transfer_call`, and the secure proof
+        // came before this callback.
+        let Some(mut unconfirmed) = self.fast_provers.unconfirmed_transfers.get(content_hash)
+        else {
+            return;
+        };
+        unconfirmed.paid = true;
+        self.fast_provers
+            .unconfirmed_transfers
+            .insert(content_hash, &unconfirmed);
+        env::log_str(
+            &OmniBridgeEvent::FastFinTransferEvent {
+                transfer_message,
+                content_hash: (*content_hash).into(),
+                prover_account_id: unconfirmed.prover_account_id,
+            }
+            .to_log_string(),
+        );
     }
 
     fn assert_fast_transfers_not_paused(&self, chain_kind: ChainKind) {

@@ -1,6 +1,6 @@
 //! Random histories of a source chain with reorgs. After every step the recipients
 //! must not have more payouts than the final chain has deposits, and in the end
-//! exactly as many.
+//! exactly as many, with one `FinTransferEvent` for each nonce.
 //!
 //! The reorgs only reorder the deposits. A deposit that a reorg drops or changes
 //! is a real loss, which only the USD limit bounds. No fast proof of an old fork
@@ -9,9 +9,9 @@
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use near_sdk::test_utils::VMContextBuilder;
+use near_sdk::test_utils::{get_logs, VMContextBuilder};
 use near_sdk::{
-    borsh, env, mock, test_vm_config, MockedBlockchain, NearToken, PromiseOrValue,
+    borsh, env, mock, serde_json, test_vm_config, MockedBlockchain, NearToken, PromiseOrValue,
     RuntimeFeesConfig,
 };
 use omni_types::prover_result::InitTransferMessage;
@@ -90,11 +90,18 @@ fn set_storage(storage: HashMap<Vec<u8>, Vec<u8>>) {
     ));
 }
 
-/// An `ft_transfer_call` whose callback has not run.
+/// A payout whose callback has not run.
 struct Call {
     fast: bool,
     kind: usize,
     transfer: InitTransferMessage,
+}
+
+impl Call {
+    /// Only `ft_transfer_call` can be refused.
+    fn kept(&self, random: &mut Random) -> bool {
+        self.transfer.msg.is_empty() || random.below(2) == 0
+    }
 }
 
 struct History {
@@ -108,6 +115,8 @@ struct History {
     /// Calls whose callback failed, and whether the recipient kept the tokens.
     failed: Vec<(Call, bool)>,
     secure_started: bool,
+    /// `FinTransferEvent`s by nonce.
+    final_events: [usize; DEPOSITS],
 }
 
 impl History {
@@ -122,7 +131,20 @@ impl History {
             running: vec![],
             failed: vec![],
             secure_started: false,
+            final_events: [0; DEPOSITS],
         }
+    }
+
+    fn receipt<R>(&mut self, call: impl FnOnce(&mut Contract) -> R) -> Option<R> {
+        let result = receipt(&mut self.contract, call)?;
+        for log in get_logs() {
+            let event: serde_json::Value = serde_json::from_str(&log).unwrap_or_default();
+            if let Some(event) = event.get("FinTransferEvent") {
+                let nonce = event["transfer_message"]["origin_nonce"].as_u64().unwrap();
+                self.final_events[usize::try_from(nonce).unwrap()] += 1;
+            }
+        }
+        Some(result)
     }
 
     fn deposits(&self, kind: usize) -> usize {
@@ -131,22 +153,18 @@ impl History {
 
     fn paid(&mut self, fast: bool, kind: usize, transfer: InitTransferMessage) {
         self.payouts[kind] += 1;
-        if !transfer.msg.is_empty() {
-            self.running.push(Call {
-                fast,
-                kind,
-                transfer,
-            });
-        }
+        self.running.push(Call {
+            fast,
+            kind,
+            transfer,
+        });
     }
 
     fn fast(&mut self, fork: usize, nonce: usize) {
         let kind = self.forks[fork][nonce];
         let transfer = deposit(kind, nonce);
         let prover = ["fast", "safe"][self.random.below(2)];
-        let result = receipt(&mut self.contract, |contract| {
-            fin_fast_message(contract, prover, transfer.clone())
-        });
+        let result = self.receipt(|contract| fin_fast_message(contract, prover, transfer.clone()));
         if result.is_some() {
             self.paid(true, kind, transfer);
         }
@@ -156,9 +174,7 @@ impl History {
         self.secure_started = true;
         let kind = self.forks[2][nonce];
         let transfer = deposit(kind, nonce);
-        let result = receipt(&mut self.contract, |contract| {
-            secure(contract, transfer.clone())
-        });
+        let result = self.receipt(|contract| secure(contract, transfer.clone()));
         // `Value` means that a fast payout was settled.
         if let Some(PromiseOrValue::Promise(_)) = result {
             self.paid(false, kind, transfer);
@@ -167,7 +183,7 @@ impl History {
 
     fn finish(&mut self, call: &Call, kept: bool) {
         let used = if kept { call.transfer.amount.0 } else { 0 };
-        receipt(&mut self.contract, |contract| {
+        self.receipt(|contract| {
             if call.fast {
                 resolve_fast_call(contract, &call.transfer, used);
             } else {
@@ -179,7 +195,7 @@ impl History {
     }
 
     fn resolve_as_dao(&mut self, call: &Call, kept: bool) {
-        receipt(&mut self.contract, |contract| {
+        self.receipt(|contract| {
             set_env(DAO, NearToken::from_yoctonear(0), vec![]);
             contract.resolve_fast_transfer(call.transfer.clone(), kept);
         })
@@ -198,16 +214,19 @@ impl History {
             4..=6 if fork == 2 => self.secure(nonce),
             7 | 8 => {
                 if let Some(call) = self.random.take(&mut self.running) {
-                    let kept = self.random.below(2) == 0;
+                    let kept = call.kept(&mut self.random);
                     self.finish(&call, kept);
                 }
             }
             9 => {
                 if let Some(call) = self.random.take(&mut self.running) {
                     if call.fast {
-                        let kept = self.random.below(2) == 0;
+                        let kept = call.kept(&mut self.random);
                         self.payouts[call.kind] -= usize::from(!kept);
-                        self.failed.push((call, kept));
+                        // A plain transfer is recorded as paid from the start.
+                        if !call.transfer.msg.is_empty() {
+                            self.failed.push((call, kept));
+                        }
                     } else {
                         self.running.push(call);
                     }
@@ -221,7 +240,7 @@ impl History {
             11 => {
                 let hash = hash(&deposit(self.random.below(KINDS), 0));
                 let pause = self.random.below(2) == 0;
-                receipt(&mut self.contract, |contract| {
+                self.receipt(|contract| {
                     set_env(DAO, NearToken::from_yoctonear(0), vec![]);
                     contract.release_fast_transfers(vec![hash]);
                     if pause {
@@ -247,12 +266,14 @@ impl History {
         }
     }
 
-    /// Every callback and secure proof arrives, and then every proof again.
+    /// Every callback and secure proof arrives. The first round settles all fast
+    /// payouts, the second one pays the ids that conflicted with them, and the third
+    /// one repeats every proof.
     fn complete(&mut self) {
         while let Some((call, kept)) = self.failed.pop() {
             self.resolve_as_dao(&call, kept);
         }
-        for _ in 0..2 {
+        for _ in 0..3 {
             while let Some(call) = self.running.pop() {
                 self.finish(&call, true);
             }
@@ -273,6 +294,7 @@ impl History {
             amount += self.deposits(kind) as u128 * deposit(kind, 0).amount.0;
         }
         assert_eq!(paid_out(&self.contract), amount);
+        assert_eq!(self.final_events, [1; DEPOSITS]);
         assert!((0..DEPOSITS as u64).all(|nonce| self.contract.is_transfer_finalised(id(nonce))));
         assert_eq!(self.contract.get_unconfirmed_transfers_count(), 0);
         assert_eq!(in_flight(&self.contract, "fast"), 0);
