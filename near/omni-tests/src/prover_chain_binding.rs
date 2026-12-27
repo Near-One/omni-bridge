@@ -5,16 +5,15 @@
 
 #[cfg(test)]
 mod tests {
+    use near_api::{
+        types::transaction::result::{ExecutionFinalResult, ExecutionSuccess},
+        Contract, NearToken,
+    };
     use near_sdk::{
         borsh,
         json_types::U128,
         serde_json::{self, json},
         AccountId,
-    };
-    use near_workspaces::{
-        result::{ExecutionFinalResult, ExecutionSuccess},
-        types::NearToken,
-        Account, Contract,
     };
     use omni_types::{
         locker_args::{
@@ -31,7 +30,7 @@ mod tests {
     use rstest::rstest;
 
     use crate::{
-        environment::TestEnvBuilder,
+        environment::{Node, TestEnvBuilder},
         helpers::tests::{
             account_n, base_eoa_address, base_factory_address, base_token_address, build_artifacts,
             eth_eoa_address, eth_factory_address, eth_token_address, get_event_data,
@@ -43,18 +42,19 @@ mod tests {
     const LOCKED_ON_BASE: u128 = 1_000_000;
 
     struct TestSetup {
+        node: Node,
         token_contract: Contract,
         base_token_contract: Contract,
         locker_contract: Contract,
-        relayer_account: Account,
+        relayer_account: AccountId,
         required_balance_for_fin_transfer: NearToken,
     }
 
     impl TestSetup {
         fn token_contract_for(&self, chain: ChainKind) -> &AccountId {
             match chain {
-                ChainKind::Eth => self.token_contract.id(),
-                ChainKind::Base => self.base_token_contract.id(),
+                ChainKind::Eth => self.token_contract.account_id(),
+                ChainKind::Base => self.base_token_contract.account_id(),
                 _ => panic!("unsupported chain in test"),
             }
         }
@@ -95,118 +95,168 @@ mod tests {
             .with_native_nep141_token(24)
             .await?;
         let relayer_account = env.setup_trusted_relayer(relayer_account_id()).await?;
-        env.storage_deposit(relayer_account.id()).await?;
-        let worker = env.worker;
+        env.storage_deposit(&relayer_account).await?;
+        let node = env.node;
         let locker_contract = env.bridge_contract;
         let token_contract = env.token.contract;
 
         locker_contract
-            .call("add_factory")
-            .args_json(json!({ "address": base_factory_address() }))
+            .call_function("add_factory", json!({ "address": base_factory_address() }))
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(locker_contract.account_id().clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()?;
 
-        let provers: Vec<(ChainKind, AccountId)> =
-            locker_contract.view("get_provers").await?.json()?;
+        let provers: Vec<(ChainKind, AccountId)> = locker_contract
+            .call_function("get_provers", ())
+            .read_only()
+            .fetch_from(&node.network)
+            .await?
+            .data;
         let (_, eth_prover) = provers
             .into_iter()
             .find(|(chain, _)| *chain == ChainKind::Eth)
             .expect("Eth prover registered by the environment");
         locker_contract
-            .call("add_prover")
-            .args_json(json!({ "chain": "Base", "account_id": eth_prover }))
+            .call_function(
+                "add_prover",
+                json!({ "chain": "Base", "account_id": eth_prover }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(locker_contract.account_id().clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()?;
 
-        let base_token_contract = worker.dev_deploy(&build_artifacts.mock_token).await?;
+        let base_token_contract = node
+            .deploy("base-token", &build_artifacts.mock_token)
+            .await?;
         base_token_contract
-            .call("new_default_meta")
-            .args_json(json!({
-                "owner_id": base_token_contract.id(),
-                "total_supply": U128(u128::MAX)
-            }))
+            .call_function(
+                "new_default_meta",
+                json!({
+                    "owner_id": base_token_contract.account_id(),
+                    "total_supply": U128(u128::MAX)
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(
+                base_token_contract.account_id().clone(),
+                node.signer.clone(),
+            )
+            .send_to(&node.network)
             .await?
             .into_result()?;
         base_token_contract
-            .call("storage_deposit")
-            .args_json(json!({
-                "account_id": locker_contract.id(),
-                "registration_only": true,
-            }))
+            .call_function(
+                "storage_deposit",
+                json!({
+                    "account_id": locker_contract.account_id(),
+                    "registration_only": true,
+                }),
+            )
+            .transaction()
             .deposit(NEP141_DEPOSIT)
             .max_gas()
-            .transact()
+            .with_signer(
+                base_token_contract.account_id().clone(),
+                node.signer.clone(),
+            )
+            .send_to(&node.network)
             .await?
             .into_result()?;
 
         // Positive control for bind_token: a Base proof through the Base prover.
         let required_deposit: NearToken = locker_contract
-            .view("required_balance_for_bind_token")
+            .call_function("required_balance_for_bind_token", ())
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
+            .data;
         let bind_result = locker_contract
-            .call("bind_token")
-            .args_borsh(bind_token_args(
-                base_token_contract.id(),
-                ChainKind::Base,
-                ChainKind::Base,
-            ))
+            .call_function_borsh(
+                "bind_token",
+                bind_token_args(
+                    base_token_contract.account_id(),
+                    ChainKind::Base,
+                    ChainKind::Base,
+                ),
+            )
+            .transaction()
             .deposit(required_deposit)
             .max_gas()
-            .transact()
-            .await?;
+            .with_signer(locker_contract.account_id().clone(), node.signer.clone())
+            .send_to(&node.network)
+            .await?
+            .into_result()?;
         assert!(
             bind_result.failures().is_empty(),
             "bind_token failed: {:?}",
             bind_result.failures()
         );
         let bound: Option<OmniAddress> = locker_contract
-            .view("get_token_address")
-            .args_json(json!({
-                "chain_kind": ChainKind::Base,
-                "token": base_token_contract.id(),
-            }))
+            .call_function(
+                "get_token_address",
+                json!({
+                    "chain_kind": ChainKind::Base,
+                    "token": base_token_contract.account_id(),
+                }),
+            )
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(bound, Some(base_token_address()));
 
         locker_contract
-            .call("set_locked_tokens")
-            .args_json(json!({
-                "args": [{
-                    "chain_kind": ChainKind::Base,
-                    "token_id": base_token_contract.id(),
-                    "amount": U128(LOCKED_ON_BASE),
-                }]
-            }))
+            .call_function(
+                "set_locked_tokens",
+                json!({
+                    "args": [{
+                        "chain_kind": ChainKind::Base,
+                        "token_id": base_token_contract.account_id(),
+                        "amount": U128(LOCKED_ON_BASE),
+                    }]
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(locker_contract.account_id().clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()?;
         base_token_contract
-            .call("ft_transfer")
-            .args_json(json!({
-                "receiver_id": locker_contract.id(),
-                "amount": U128(LOCKED_ON_BASE),
-            }))
+            .call_function(
+                "ft_transfer",
+                json!({
+                    "receiver_id": locker_contract.account_id(),
+                    "amount": U128(LOCKED_ON_BASE),
+                }),
+            )
+            .transaction()
             .deposit(NearToken::from_yoctonear(1))
             .max_gas()
-            .transact()
+            .with_signer(
+                base_token_contract.account_id().clone(),
+                node.signer.clone(),
+            )
+            .send_to(&node.network)
             .await?
             .into_result()?;
 
         let required_balance_for_fin_transfer: NearToken = locker_contract
-            .view("required_balance_for_fin_transfer")
+            .call_function("required_balance_for_fin_transfer", ())
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
+            .data;
 
         Ok(TestSetup {
+            node,
             token_contract,
             base_token_contract,
             locker_contract,
@@ -300,26 +350,33 @@ mod tests {
         let setup = setup(build_artifacts).await?;
 
         let result = setup
-            .relayer_account
-            .call(setup.locker_contract.id(), "fin_transfer")
-            .args_borsh(fin_transfer_args(
-                setup.token_contract_for(proof_chain),
-                &account_n(1),
-                proof_chain,
-                chain_kind,
-            ))
+            .locker_contract
+            .call_function_borsh(
+                "fin_transfer",
+                fin_transfer_args(
+                    setup.token_contract_for(proof_chain),
+                    &account_n(1),
+                    proof_chain,
+                    chain_kind,
+                ),
+            )
+            .transaction()
             .deposit(NEP141_DEPOSIT.saturating_add(setup.required_balance_for_fin_transfer))
             .max_gas()
-            .transact()
-            .await?;
+            .with_signer(setup.relayer_account.clone(), setup.node.signer.clone())
+            .send_to(&setup.node.network)
+            .await?
+            .into_full()
+            .unwrap();
         assert_error(&result, "ERR_PROOF_CHAIN_MISMATCH");
 
         for token_contract in [&setup.token_contract, &setup.base_token_contract] {
             let recipient_balance: U128 = token_contract
-                .view("ft_balance_of")
-                .args_json(json!({ "account_id": account_n(1) }))
+                .call_function("ft_balance_of", json!({ "account_id": account_n(1) }))
+                .read_only()
+                .fetch_from(&setup.node.network)
                 .await?
-                .json()?;
+                .data;
             assert_eq!(recipient_balance.0, 0);
         }
 
@@ -334,37 +391,46 @@ mod tests {
         let setup = setup(build_artifacts).await?;
 
         setup
-            .relayer_account
-            .call(setup.locker_contract.id(), "fin_transfer")
-            .args_borsh(fin_transfer_args(
-                setup.base_token_contract.id(),
-                &account_n(1),
-                ChainKind::Base,
-                ChainKind::Base,
-            ))
+            .locker_contract
+            .call_function_borsh(
+                "fin_transfer",
+                fin_transfer_args(
+                    setup.base_token_contract.account_id(),
+                    &account_n(1),
+                    ChainKind::Base,
+                    ChainKind::Base,
+                ),
+            )
+            .transaction()
             .deposit(NEP141_DEPOSIT.saturating_add(setup.required_balance_for_fin_transfer))
             .max_gas()
-            .transact()
+            .with_signer(setup.relayer_account.clone(), setup.node.signer.clone())
+            .send_to(&setup.node.network)
             .await?
             .into_result()?;
 
         let recipient_balance: U128 = setup
             .base_token_contract
-            .view("ft_balance_of")
-            .args_json(json!({ "account_id": account_n(1) }))
+            .call_function("ft_balance_of", json!({ "account_id": account_n(1) }))
+            .read_only()
+            .fetch_from(&setup.node.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(recipient_balance.0, AMOUNT);
 
         let locked: Option<U128> = setup
             .locker_contract
-            .view("get_locked_tokens")
-            .args_json(json!({
-                "chain_kind": ChainKind::Base,
-                "token_id": setup.base_token_contract.id(),
-            }))
+            .call_function(
+                "get_locked_tokens",
+                json!({
+                    "chain_kind": ChainKind::Base,
+                    "token_id": setup.base_token_contract.account_id(),
+                }),
+            )
+            .read_only()
+            .fetch_from(&setup.node.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(locked, Some(U128(LOCKED_ON_BASE - AMOUNT)));
 
         Ok(())
@@ -378,18 +444,24 @@ mod tests {
         let setup = setup(build_artifacts).await?;
 
         let result = setup
-            .relayer_account
-            .call(setup.locker_contract.id(), "fin_transfer")
-            .args_borsh(fin_transfer_args(
-                setup.token_contract.id(),
-                &account_n(1),
-                ChainKind::Eth,
-                ChainKind::Arb,
-            ))
+            .locker_contract
+            .call_function_borsh(
+                "fin_transfer",
+                fin_transfer_args(
+                    setup.token_contract.account_id(),
+                    &account_n(1),
+                    ChainKind::Eth,
+                    ChainKind::Arb,
+                ),
+            )
+            .transaction()
             .deposit(NEP141_DEPOSIT.saturating_add(setup.required_balance_for_fin_transfer))
             .max_gas()
-            .transact()
-            .await?;
+            .with_signer(setup.relayer_account.clone(), setup.node.signer.clone())
+            .send_to(&setup.node.network)
+            .await?
+            .into_full()
+            .unwrap();
         assert_error(&result, "ERR_PROVER_FOR_CHAIN_KIND_NOT_REGISTERED");
 
         Ok(())
@@ -407,21 +479,27 @@ mod tests {
                 origin_chain: ChainKind::Near,
                 origin_nonce: 1,
             },
-            fee_recipient: Some(setup.relayer_account.id().clone()),
+            fee_recipient: Some(setup.relayer_account.clone()),
             amount: U128(AMOUNT),
             emitter_address: base_factory_address(),
         });
         let result = setup
-            .relayer_account
-            .call(setup.locker_contract.id(), "claim_fee")
-            .args_borsh(ClaimFeeArgs {
-                chain_kind: ChainKind::Eth,
-                prover_args: borsh::to_vec(&prover_result)?,
-            })
+            .locker_contract
+            .call_function_borsh(
+                "claim_fee",
+                ClaimFeeArgs {
+                    chain_kind: ChainKind::Eth,
+                    prover_args: borsh::to_vec(&prover_result)?,
+                },
+            )
+            .transaction()
             .deposit(NearToken::from_yoctonear(1))
             .max_gas()
-            .transact()
-            .await?;
+            .with_signer(setup.relayer_account.clone(), setup.node.signer.clone())
+            .send_to(&setup.node.network)
+            .await?
+            .into_full()
+            .unwrap();
         assert_error(&result, "ERR_PROOF_CHAIN_MISMATCH");
 
         Ok(())
@@ -443,20 +521,31 @@ mod tests {
         });
         let required_deposit: NearToken = setup
             .locker_contract
-            .view("required_balance_for_deploy_token")
+            .call_function("required_balance_for_deploy_token", ())
+            .read_only()
+            .fetch_from(&setup.node.network)
             .await?
-            .json()?;
+            .data;
         let result = setup
             .locker_contract
-            .call("deploy_token")
-            .args_borsh(DeployTokenArgs {
-                chain_kind: ChainKind::Eth,
-                prover_args: borsh::to_vec(&prover_result)?,
-            })
+            .call_function_borsh(
+                "deploy_token",
+                DeployTokenArgs {
+                    chain_kind: ChainKind::Eth,
+                    prover_args: borsh::to_vec(&prover_result)?,
+                },
+            )
+            .transaction()
             .deposit(required_deposit)
             .max_gas()
-            .transact()
-            .await?;
+            .with_signer(
+                setup.locker_contract.account_id().clone(),
+                setup.node.signer.clone(),
+            )
+            .send_to(&setup.node.network)
+            .await?
+            .into_full()
+            .unwrap();
         assert_error(&result, "ERR_PROOF_CHAIN_MISMATCH");
 
         Ok(())
@@ -471,32 +560,47 @@ mod tests {
 
         let required_deposit: NearToken = setup
             .locker_contract
-            .view("required_balance_for_bind_token")
+            .call_function("required_balance_for_bind_token", ())
+            .read_only()
+            .fetch_from(&setup.node.network)
             .await?
-            .json()?;
+            .data;
         let result = setup
             .locker_contract
-            .call("bind_token")
-            .args_borsh(bind_token_args(
-                setup.token_contract.id(),
-                ChainKind::Base,
-                ChainKind::Eth,
-            ))
+            .call_function_borsh(
+                "bind_token",
+                bind_token_args(
+                    setup.token_contract.account_id(),
+                    ChainKind::Base,
+                    ChainKind::Eth,
+                ),
+            )
+            .transaction()
             .deposit(required_deposit)
             .max_gas()
-            .transact()
-            .await?;
+            .with_signer(
+                setup.locker_contract.account_id().clone(),
+                setup.node.signer.clone(),
+            )
+            .send_to(&setup.node.network)
+            .await?
+            .into_full()
+            .unwrap();
         assert_error(&result, "ERR_PROOF_CHAIN_MISMATCH");
 
         let bound: Option<OmniAddress> = setup
             .locker_contract
-            .view("get_token_address")
-            .args_json(json!({
-                "chain_kind": ChainKind::Base,
-                "token": setup.token_contract.id(),
-            }))
+            .call_function(
+                "get_token_address",
+                json!({
+                    "chain_kind": ChainKind::Base,
+                    "token": setup.token_contract.account_id(),
+                }),
+            )
+            .read_only()
+            .fetch_from(&setup.node.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(bound, None);
 
         Ok(())
@@ -513,14 +617,21 @@ mod tests {
         let sender_account = setup.relayer_account.clone();
         setup
             .token_contract
-            .call("ft_transfer")
-            .args_json(json!({
-                "receiver_id": sender_account.id(),
-                "amount": U128(AMOUNT),
-            }))
+            .call_function(
+                "ft_transfer",
+                json!({
+                    "receiver_id": sender_account,
+                    "amount": U128(AMOUNT),
+                }),
+            )
+            .transaction()
             .deposit(NearToken::from_yoctonear(1))
             .max_gas()
-            .transact()
+            .with_signer(
+                setup.token_contract.account_id().clone(),
+                setup.node.signer.clone(),
+            )
+            .send_to(&setup.node.network)
             .await?
             .into_result()?;
         let init_transfer_msg = InitTransferMsg {
@@ -532,37 +643,40 @@ mod tests {
         };
         let storage_deposit: NearToken = setup
             .locker_contract
-            .view("required_balance_for_init_transfer")
-            .args_json(json!({
-                "recipient": init_transfer_msg.recipient,
-                "sender": OmniAddress::Near(sender_account.id().clone()),
-            }))
+            .call_function(
+                "required_balance_for_init_transfer",
+                json!({
+                    "recipient": init_transfer_msg.recipient,
+                    "sender": OmniAddress::Near(sender_account.clone()),
+                }),
+            )
+            .read_only()
+            .fetch_from(&setup.node.network)
             .await?
-            .json()?;
+            .data;
         let account_balance: NearToken = setup
             .locker_contract
-            .view("required_balance_for_account")
+            .call_function("required_balance_for_account", ())
+            .read_only()
+            .fetch_from(&setup.node.network)
             .await?
-            .json()?;
-        sender_account
-            .call(setup.locker_contract.id(), "storage_deposit")
-            .args_json(json!({ "account_id": sender_account.id() }))
+            .data;
+        setup
+            .locker_contract
+            .call_function("storage_deposit", json!({ "account_id": sender_account }))
+            .transaction()
             .deposit(storage_deposit.saturating_add(account_balance))
             .max_gas()
-            .transact()
+            .with_signer(sender_account.clone(), setup.node.signer.clone())
+            .send_to(&setup.node.network)
             .await?
             .into_result()?;
-        let transfer_result = sender_account
-            .call(setup.token_contract.id(), "ft_transfer_call")
-            .args_json(json!({
-                "receiver_id": setup.locker_contract.id(),
+        let transfer_result = setup.token_contract.call_function("ft_transfer_call", json!({
+                "receiver_id": setup.locker_contract.account_id(),
                 "amount": U128(AMOUNT),
                 "memo": None::<String>,
                 "msg": serde_json::to_string(&BridgeOnTransferMsg::InitTransfer(init_transfer_msg))?,
-            }))
-            .deposit(NearToken::from_yoctonear(1))
-            .max_gas()
-            .transact()
+            })).transaction().deposit(NearToken::from_yoctonear(1)).max_gas().with_signer(sender_account.clone(), setup.node.signer.clone()).send_to(&setup.node.network)
             .await?
             .into_result()?;
         let transfer_message = transfer_message_from_event(&transfer_result)?;
@@ -575,35 +689,45 @@ mod tests {
                 origin_chain: ChainKind::Near,
                 origin_nonce: transfer_message.origin_nonce,
             },
-            fee_recipient: Some(setup.relayer_account.id().clone()),
+            fee_recipient: Some(setup.relayer_account.clone()),
             amount: U128(AMOUNT),
             emitter_address: base_factory_address(),
         });
         let result = setup
-            .relayer_account
-            .call(setup.locker_contract.id(), "claim_fee")
-            .args_borsh(ClaimFeeArgs {
-                chain_kind: ChainKind::Base,
-                prover_args: borsh::to_vec(&prover_result)?,
-            })
+            .locker_contract
+            .call_function_borsh(
+                "claim_fee",
+                ClaimFeeArgs {
+                    chain_kind: ChainKind::Base,
+                    prover_args: borsh::to_vec(&prover_result)?,
+                },
+            )
+            .transaction()
             .deposit(NearToken::from_yoctonear(1))
             .max_gas()
-            .transact()
-            .await?;
+            .with_signer(setup.relayer_account.clone(), setup.node.signer.clone())
+            .send_to(&setup.node.network)
+            .await?
+            .into_full()
+            .unwrap();
         assert_error(&result, "ERR_PROOF_CHAIN_MISMATCH");
 
         // The transfer is still pending.
         let pending: serde_json::Value = setup
             .locker_contract
-            .view("get_transfer_message")
-            .args_json(json!({
-                "transfer_id": TransferId {
-                    origin_chain: ChainKind::Near,
-                    origin_nonce: transfer_message.origin_nonce,
-                },
-            }))
+            .call_function(
+                "get_transfer_message",
+                json!({
+                    "transfer_id": TransferId {
+                        origin_chain: ChainKind::Near,
+                        origin_nonce: transfer_message.origin_nonce,
+                    },
+                }),
+            )
+            .read_only()
+            .fetch_from(&setup.node.network)
             .await?
-            .json()?;
+            .data;
         assert!(pending.is_object());
 
         Ok(())

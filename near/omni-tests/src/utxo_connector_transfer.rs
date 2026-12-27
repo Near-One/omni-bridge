@@ -1,11 +1,11 @@
 #[cfg(test)]
 mod tests {
+    use near_api::{types::transaction::result::ExecutionFinalResult, Contract, NearToken};
     use near_sdk::{
         json_types::U128,
         serde_json::{self, json},
         AccountId,
     };
-    use near_workspaces::{result::ExecutionFinalResult, types::NearToken};
     use omni_types::{
         BridgeOnTransferMsg, ChainKind, InitTransferMsg, OmniAddress, TransferId, TransferMessage,
     };
@@ -15,10 +15,11 @@ mod tests {
     use crate::{environment::*, helpers::tests::BuildArtifacts};
 
     struct TestEnv {
-        token_contract: near_workspaces::Contract,
-        bridge_contract: near_workspaces::Contract,
-        utxo_connector: near_workspaces::Contract,
-        relayer_account: near_workspaces::Account,
+        node: Node,
+        token_contract: Contract,
+        bridge_contract: Contract,
+        utxo_connector: Contract,
+        relayer_account: AccountId,
     }
 
     impl TestEnv {
@@ -29,43 +30,51 @@ mod tests {
                 .await?;
 
             let relayer_account = env_builder.setup_trusted_relayer(account_n(10)).await?;
-            env_builder.storage_deposit(relayer_account.id()).await?;
+            env_builder.storage_deposit(&relayer_account).await?;
             env_builder
-                .omni_storage_deposit(relayer_account.id(), 1_000_000_000_000_000_000_000_000)
+                .omni_storage_deposit(&relayer_account, 1_000_000_000_000_000_000_000_000)
                 .await?;
             env_builder
-                .mint_tokens(relayer_account.id(), 1_000_000_000)
+                .mint_tokens(&relayer_account, 1_000_000_000)
                 .await?;
             env_builder
                 .bridge_contract
-                .call("set_locked_tokens")
-                .args_json(json!({
-                    "args": [
-                        {
-                            "chain_kind": ChainKind::Base,
-                            "token_id": env_builder.token.contract.id(),
-                            "amount": U128(0),
-                        },
-                        {
-                            "chain_kind": ChainKind::Near,
-                            "token_id": env_builder.token.contract.id(),
-                            "amount": U128(1_000_000_000),
-                        }
-                    ]
-                }))
+                .call_function(
+                    "set_locked_tokens",
+                    json!({
+                        "args": [
+                            {
+                                "chain_kind": ChainKind::Base,
+                                "token_id": env_builder.token.contract.account_id(),
+                                "amount": U128(0),
+                            },
+                            {
+                                "chain_kind": ChainKind::Near,
+                                "token_id": env_builder.token.contract.account_id(),
+                                "amount": U128(1_000_000_000),
+                            }
+                        ]
+                    }),
+                )
+                .transaction()
                 .max_gas()
-                .transact()
+                .with_signer(
+                    env_builder.bridge_contract.account_id().clone(),
+                    env_builder.node.signer.clone(),
+                )
+                .send_to(&env_builder.node.network)
                 .await?
                 .into_result()?;
 
             env_builder
                 .mint_tokens(
-                    env_builder.utxo_connector.as_ref().unwrap().id(),
+                    env_builder.utxo_connector.as_ref().unwrap().account_id(),
                     1_000_000_000_000,
                 )
                 .await?;
 
             Ok(Self {
+                node: env_builder.node,
                 token_contract: env_builder.token.contract,
                 bridge_contract: env_builder.bridge_contract,
                 utxo_connector: env_builder.utxo_connector.unwrap(),
@@ -75,16 +84,21 @@ mod tests {
     }
 
     async fn get_balance(
-        token_contract: &near_workspaces::Contract,
+        node: &Node,
+        token_contract: &Contract,
         account_id: &AccountId,
     ) -> anyhow::Result<U128> {
         let balance: U128 = token_contract
-            .view("ft_balance_of")
-            .args_json(json!({
-                "account_id": account_id,
-            }))
+            .call_function(
+                "ft_balance_of",
+                json!({
+                    "account_id": account_id,
+                }),
+            )
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
+            .data;
 
         Ok(balance)
     }
@@ -112,19 +126,24 @@ mod tests {
     }
 
     async fn get_transfer_message(
-        bridge_contract: &near_workspaces::Contract,
+        node: &Node,
+        bridge_contract: &Contract,
     ) -> Option<TransferMessage> {
         bridge_contract
-            .view("get_transfer_message")
-            .args_json(json!({
-                "transfer_id": TransferId {
-                    origin_chain: ChainKind::Near,
-                    origin_nonce: 1,
-                },
-            }))
+            .call_function(
+                "get_transfer_message",
+                json!({
+                    "transfer_id": TransferId {
+                        origin_chain: ChainKind::Near,
+                        origin_nonce: 1,
+                    },
+                }),
+            )
+            .read_only()
+            .fetch_from(&node.network)
             .await
             .ok()
-            .and_then(|r| r.json().ok())
+            .map(|message| message.data)
     }
 
     #[rstest]
@@ -135,19 +154,28 @@ mod tests {
         let env = TestEnv::new(build_artifacts).await?;
         let amount: u128 = 100_000_000;
 
-        let connector_balance_before =
-            get_balance(&env.token_contract, env.utxo_connector.id()).await?;
+        let connector_balance_before = get_balance(
+            &env.node,
+            &env.token_contract,
+            env.utxo_connector.account_id(),
+        )
+        .await?;
 
         let result = env
-            .relayer_account
-            .call(env.utxo_connector.id(), "verify_deposit")
-            .args_json(json!({
-                "amount": U128(amount),
-                "msg": init_transfer_msg(0),
-            }))
+            .utxo_connector
+            .call_function(
+                "verify_deposit",
+                json!({
+                    "amount": U128(amount),
+                    "msg": init_transfer_msg(0),
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
-            .await?;
+            .with_signer(env.relayer_account.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
+            .await?
+            .into_result()?;
 
         assert!(
             result.failures().is_empty(),
@@ -155,22 +183,26 @@ mod tests {
             result.failures()
         );
 
-        let connector_balance_after =
-            get_balance(&env.token_contract, env.utxo_connector.id()).await?;
+        let connector_balance_after = get_balance(
+            &env.node,
+            &env.token_contract,
+            env.utxo_connector.account_id(),
+        )
+        .await?;
         assert_eq!(
             connector_balance_before.0,
             connector_balance_after.0 + amount,
             "Connector should have spent the deposited amount"
         );
 
-        let transfer_message = get_transfer_message(&env.bridge_contract)
+        let transfer_message = get_transfer_message(&env.node, &env.bridge_contract)
             .await
             .expect("Transfer message should be created");
         assert_eq!(transfer_message.amount.0, amount);
         assert_eq!(transfer_message.recipient, base_eoa_address());
         assert_eq!(
             transfer_message.sender,
-            OmniAddress::Near(env.utxo_connector.id().clone())
+            OmniAddress::Near(env.utxo_connector.account_id().clone())
         );
         assert_eq!(transfer_message.fee.native_fee.0, 0);
 
@@ -185,8 +217,12 @@ mod tests {
         let env = TestEnv::new(build_artifacts).await?;
         let amount: u128 = 100_000_000;
 
-        let connector_balance_before =
-            get_balance(&env.token_contract, env.utxo_connector.id()).await?;
+        let connector_balance_before = get_balance(
+            &env.node,
+            &env.token_contract,
+            env.utxo_connector.account_id(),
+        )
+        .await?;
 
         // Legacy msg format; `utxo_id` is an arbitrary string, not `tx_hash@vout`.
         let legacy_msg = json!({
@@ -200,15 +236,20 @@ mod tests {
         .to_string();
 
         let result = env
-            .relayer_account
-            .call(env.utxo_connector.id(), "verify_deposit")
-            .args_json(json!({
-                "amount": U128(amount),
-                "msg": legacy_msg,
-            }))
+            .utxo_connector
+            .call_function(
+                "verify_deposit",
+                json!({
+                    "amount": U128(amount),
+                    "msg": legacy_msg,
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
-            .await?;
+            .with_signer(env.relayer_account.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
+            .await?
+            .into_result()?;
 
         assert!(
             result.failures().is_empty(),
@@ -216,22 +257,26 @@ mod tests {
             result.failures()
         );
 
-        let connector_balance_after =
-            get_balance(&env.token_contract, env.utxo_connector.id()).await?;
+        let connector_balance_after = get_balance(
+            &env.node,
+            &env.token_contract,
+            env.utxo_connector.account_id(),
+        )
+        .await?;
         assert_eq!(
             connector_balance_before.0,
             connector_balance_after.0 + amount,
             "Connector should have spent the deposited amount"
         );
 
-        let transfer_message = get_transfer_message(&env.bridge_contract)
+        let transfer_message = get_transfer_message(&env.node, &env.bridge_contract)
             .await
             .expect("Transfer message should be created");
         assert_eq!(transfer_message.amount.0, amount);
         assert_eq!(transfer_message.recipient, base_eoa_address());
         assert_eq!(
             transfer_message.sender,
-            OmniAddress::Near(env.utxo_connector.id().clone())
+            OmniAddress::Near(env.utxo_connector.account_id().clone())
         );
         assert_eq!(transfer_message.fee.fee.0, 1700);
         assert_eq!(transfer_message.fee.native_fee.0, 0);
@@ -249,30 +294,48 @@ mod tests {
         let env = TestEnv::new(build_artifacts).await?;
         let amount: u128 = 100_000_000;
 
-        let connector_balance_before =
-            get_balance(&env.token_contract, env.utxo_connector.id()).await?;
+        let connector_balance_before = get_balance(
+            &env.node,
+            &env.token_contract,
+            env.utxo_connector.account_id(),
+        )
+        .await?;
         let relayer_storage_before: serde_json::Value = env
             .bridge_contract
-            .view("storage_balance_of")
-            .args_json(json!({ "account_id": env.relayer_account.id() }))
+            .call_function(
+                "storage_balance_of",
+                json!({ "account_id": env.relayer_account }),
+            )
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
 
         let result = env
-            .relayer_account
-            .call(env.utxo_connector.id(), "verify_deposit")
-            .args_json(json!({
-                "amount": U128(amount),
-                "msg": init_transfer_msg(1_000_000),
-            }))
+            .utxo_connector
+            .call_function(
+                "verify_deposit",
+                json!({
+                    "amount": U128(amount),
+                    "msg": init_transfer_msg(1_000_000),
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
-            .await?;
+            .with_signer(env.relayer_account.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
+            .await?
+            .into_full()
+            .unwrap();
 
         assert!(has_error_message(&result, "ERR_NATIVE_FEE_FOR_UTXO_CHAIN"));
 
-        let connector_balance_after =
-            get_balance(&env.token_contract, env.utxo_connector.id()).await?;
+        let connector_balance_after = get_balance(
+            &env.node,
+            &env.token_contract,
+            env.utxo_connector.account_id(),
+        )
+        .await?;
         assert_eq!(
             connector_balance_before.0, connector_balance_after.0,
             "Tokens should be fully refunded to the connector"
@@ -280,16 +343,22 @@ mod tests {
 
         let relayer_storage_after: serde_json::Value = env
             .bridge_contract
-            .view("storage_balance_of")
-            .args_json(json!({ "account_id": env.relayer_account.id() }))
+            .call_function(
+                "storage_balance_of",
+                json!({ "account_id": env.relayer_account }),
+            )
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(
             relayer_storage_before["available"], relayer_storage_after["available"],
             "Relayer storage balance must not be charged"
         );
 
-        assert!(get_transfer_message(&env.bridge_contract).await.is_none());
+        assert!(get_transfer_message(&env.node, &env.bridge_contract)
+            .await
+            .is_none());
 
         Ok(())
     }
@@ -303,21 +372,18 @@ mod tests {
 
         // Create a random account that has no roles
         let random_account = env
-            .bridge_contract
-            .as_account()
-            .create_subaccount("random-user")
-            .initial_balance(NearToken::from_near(5))
-            .transact()
-            .await?
-            .into_result()?;
+            .node
+            .create_account("random-user".parse().unwrap())
+            .await?;
 
         // Verify this account is not a trusted relayer
         let is_trusted: bool = env
             .bridge_contract
-            .view("is_trusted_relayer")
-            .args_json(json!({"account_id": random_account.id()}))
+            .call_function("is_trusted_relayer", json!({"account_id": random_account}))
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert!(
             !is_trusted,
             "random account should not be a trusted relayer"
@@ -326,28 +392,33 @@ mod tests {
         // Attempt to call submit_transfer_to_utxo_chain_connector from the random account.
         // The #[trusted_relayer] guard should reject this before the method body runs,
         // so a dummy transfer_id is sufficient.
-        let result = random_account
-            .call(
-                env.bridge_contract.id(),
+        let err = env
+            .bridge_contract
+            .call_function(
                 "submit_transfer_to_utxo_chain_connector",
+                json!({
+                    "transfer_id": TransferId {
+                        origin_chain: ChainKind::Near,
+                        origin_nonce: 1,
+                    },
+                    "msg": "{}",
+                    "fee_recipient": null,
+                    "fee": null,
+                }),
             )
-            .args_json(json!({
-                "transfer_id": TransferId {
-                    origin_chain: ChainKind::Near,
-                    origin_nonce: 1,
-                },
-                "msg": "{}",
-                "fee_recipient": null,
-                "fee": null,
-            }))
+            .transaction()
             .deposit(NearToken::from_yoctonear(1))
             .max_gas()
-            .transact()
-            .await?;
+            .with_signer(random_account.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
+            .await?
+            .into_result()
+            .expect_err("Unprivileged account should not be able to submit the transfer")
+            .to_string();
 
         assert!(
-            result.into_result().is_err(),
-            "Unprivileged account should not be able to call submit_transfer_to_utxo_chain_connector"
+            err.contains("Relayer is not active"),
+            "unexpected error: {err}"
         );
 
         Ok(())

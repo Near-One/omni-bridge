@@ -2,8 +2,8 @@
 pub mod tests {
     use std::path::Path;
 
-    use near_sdk::{borsh, json_types::U128, serde_json, AccountId, CryptoHash};
-    use near_workspaces::{result::ExecutionSuccess, types::NearToken};
+    use near_api::types::transaction::result::ExecutionSuccess;
+    use near_sdk::{borsh, json_types::U128, serde_json, AccountId, CryptoHash, NearToken};
     use omni_types::{
         locker_args::{BindTokenArgs, ClaimFeeArgs, DeployTokenArgs},
         prover_result::{DeployTokenMessage, FinTransferMessage, LogMetadataMessage, ProverResult},

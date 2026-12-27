@@ -1,10 +1,10 @@
 #[cfg(test)]
 mod tests {
+    use near_api::{AccountId, NearToken};
     use near_sdk::{
         json_types::U128,
         serde_json::{self, json},
     };
-    use near_workspaces::{types::NearToken, AccountId};
     use omni_types::{
         BridgeOnTransferMsg, ChainKind, Fee, InitTransferMsg, OmniAddress, TransferId,
         TransferMessage, TransferMessageStorageAccount,
@@ -63,60 +63,88 @@ mod tests {
 
         // Deploy a second NEP-141 ("nzec") to act as the Zcash chain's native
         // wrapper. Same wasm as the BTC-side token.
-        let nzec_token = env.worker.dev_deploy(&build_artifacts.mock_token).await?;
+        let nzec_token = env
+            .node
+            .deploy("nzec-token", &build_artifacts.mock_token)
+            .await?;
         nzec_token
-            .call("new_default_meta")
-            .args_json(json!({
-                "owner_id": nzec_token.id(),
-                "total_supply": U128(u128::MAX),
-            }))
+            .call_function(
+                "new_default_meta",
+                json!({
+                    "owner_id": nzec_token.account_id(),
+                    "total_supply": U128(u128::MAX),
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(nzec_token.account_id().clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         // Deploy a second mock UTXO connector to play the role of
         // zcash-connector.bridge.near.
         let zcash_connector = env
-            .worker
-            .dev_deploy(&build_artifacts.mock_utxo_connector)
+            .node
+            .deploy("zcash-connector", &build_artifacts.mock_utxo_connector)
             .await?;
         zcash_connector
-            .call("new")
-            .args_json(json!({
-                "bridge_account": env.bridge_contract.id(),
-                "token_account": nzec_token.id(),
-            }))
+            .call_function(
+                "new",
+                json!({
+                    "bridge_account": env.bridge_contract.account_id(),
+                    "token_account": nzec_token.account_id(),
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(
+                zcash_connector.account_id().clone(),
+                env.node.signer.clone(),
+            )
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         env.bridge_contract
-            .call("add_utxo_chain_connector")
-            .args_json(json!({
-                "chain_kind": ChainKind::Zcash,
-                "utxo_chain_connector_id": zcash_connector.id(),
-                "utxo_chain_token_id": nzec_token.id(),
-                "decimals": 8,
-            }))
+            .call_function(
+                "add_utxo_chain_connector",
+                json!({
+                    "chain_kind": ChainKind::Zcash,
+                    "utxo_chain_connector_id": zcash_connector.account_id(),
+                    "utxo_chain_token_id": nzec_token.account_id(),
+                    "decimals": 8,
+                }),
+            )
+            .transaction()
             .deposit(NEP141_DEPOSIT.saturating_mul(3))
             .max_gas()
-            .transact()
+            .with_signer(
+                env.bridge_contract.account_id().clone(),
+                env.node.signer.clone(),
+            )
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         // Give the bridge & connector ft storage on nzec.
-        for who in [env.bridge_contract.id(), zcash_connector.id()] {
+        for who in [
+            env.bridge_contract.account_id(),
+            zcash_connector.account_id(),
+        ] {
             nzec_token
-                .call("storage_deposit")
-                .args_json(json!({
-                    "account_id": who,
-                    "registration_only": true,
-                }))
+                .call_function(
+                    "storage_deposit",
+                    json!({
+                        "account_id": who,
+                        "registration_only": true,
+                    }),
+                )
+                .transaction()
                 .deposit(NEP141_DEPOSIT)
                 .max_gas()
-                .transact()
+                .with_signer(nzec_token.account_id().clone(), env.node.signer.clone())
+                .send_to(&env.node.network)
                 .await?
                 .into_result()?;
         }
@@ -133,26 +161,33 @@ mod tests {
         // Not enough to fund a transfer, so init_transfer MUST yield.
         let required_balance_account: NearToken = env
             .bridge_contract
-            .view("required_balance_for_account")
+            .call_function("required_balance_for_account", ())
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
-        attacker
-            .call(env.bridge_contract.id(), "storage_deposit")
-            .args_json(json!({ "account_id": attacker.id() }))
+            .data;
+        env.bridge_contract
+            .call_function("storage_deposit", json!({ "account_id": attacker }))
+            .transaction()
             .deposit(required_balance_account)
             .max_gas()
-            .transact()
+            .with_signer(attacker.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         // The yield branch charges the bridge contract's own storage balance
         // for the init_transfer_promises entry.
-        attacker
-            .call(env.bridge_contract.id(), "storage_deposit")
-            .args_json(json!({ "account_id": env.bridge_contract.id() }))
+        env.bridge_contract
+            .call_function(
+                "storage_deposit",
+                json!({ "account_id": env.bridge_contract.account_id() }),
+            )
+            .transaction()
             .deposit(NearToken::from_millinear(100))
             .max_gas()
-            .transact()
+            .with_signer(attacker.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
@@ -161,33 +196,39 @@ mod tests {
         // drain.
         let attacker_initial_balance: u128 = 100_000;
         nzec_token
-            .call("storage_deposit")
-            .args_json(json!({
-                "account_id": attacker.id(),
-                "registration_only": true,
-            }))
+            .call_function(
+                "storage_deposit",
+                json!({
+                    "account_id": attacker,
+                    "registration_only": true,
+                }),
+            )
+            .transaction()
             .deposit(NEP141_DEPOSIT)
             .max_gas()
-            .transact()
+            .with_signer(nzec_token.account_id().clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         // The mock token's owner is the token itself; transfer tokens from
         // owner → attacker.
-        env.worker
-            .root_account()?
-            .transfer_near(nzec_token.id(), NearToken::from_near(1))
-            .await?
-            .into_result()?;
+        env.node
+            .send_near(nzec_token.account_id(), NearToken::from_near(1))
+            .await?;
         nzec_token
-            .call("ft_transfer")
-            .args_json(json!({
-                "receiver_id": attacker.id(),
-                "amount": U128(attacker_initial_balance),
-            }))
+            .call_function(
+                "ft_transfer",
+                json!({
+                    "receiver_id": attacker,
+                    "amount": U128(attacker_initial_balance),
+                }),
+            )
+            .transaction()
             .deposit(NearToken::from_yoctonear(1))
             .max_gas()
-            .transact()
+            .with_signer(nzec_token.account_id().clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
@@ -218,11 +259,11 @@ mod tests {
         // Predict the message-storage virtual account. The nonces aren't part
         // of the hash, so we can compute this BEFORE firing the call.
         let storage_account_data = TransferMessageStorageAccount {
-            token: OmniAddress::Near(nzec_token.id().clone()),
+            token: OmniAddress::Near(nzec_token.account_id().clone()),
             amount: U128(transfer_amount),
             recipient: recipient.clone(),
             fee: Fee::default(),
-            sender: OmniAddress::Near(attacker.id().clone()),
+            sender: OmniAddress::Near(attacker.clone()),
             msg: String::new(),
         };
         let virtual_acct_id = storage_account_data.id(None);
@@ -231,26 +272,30 @@ mod tests {
         // init_transfer_resume will check the storage payer against.
         let placeholder_estimate: NearToken = env
             .bridge_contract
-            .view("required_balance_for_init_transfer")
-            .args_json(json!({}))
+            .call_function("required_balance_for_init_transfer", json!({}))
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
 
         // ── Fire the malicious ft_transfer_call (it will yield) ────────────
-        let status = attacker
-            .call(nzec_token.id(), "ft_transfer_call")
-            .args_json(json!({
-                "receiver_id": env.bridge_contract.id(),
-                "amount": U128(transfer_amount),
-                "memo": None::<String>,
-                "msg": serde_json::to_string(&BridgeOnTransferMsg::InitTransfer(init_msg))?,
-            }))
+        let transfer = env.node.send_yielding(nzec_token
+            .call_function(
+                "ft_transfer_call",
+                json!({
+                    "receiver_id": env.bridge_contract.account_id(),
+                    "amount": U128(transfer_amount),
+                    "memo": None::<String>,
+                    "msg": serde_json::to_string(&BridgeOnTransferMsg::InitTransfer(init_msg))?,
+                }),
+            )
+            .transaction()
             .deposit(NearToken::from_yoctonear(1))
             .max_gas()
-            .transact_async()
+            .with_signer(attacker.clone(), env.node.signer.clone()))
             .await?;
 
-        env.worker.fast_forward(5).await?;
+        env.node.sandbox.fast_forward(5).await?;
 
         // ── Resume the yield by depositing EXACTLY the placeholder ─────────
         //
@@ -265,17 +310,21 @@ mod tests {
         // returned without `init_transfer_internal` ever being called. (And
         // even if it were called, fix #2 removes the pending entry on
         // storage failure.)
-        attacker
-            .call(env.bridge_contract.id(), "storage_deposit")
-            .args_json(json!({ "account_id": virtual_acct_id }))
+        env.bridge_contract
+            .call_function("storage_deposit", json!({ "account_id": virtual_acct_id }))
+            .transaction()
             .deposit(placeholder_estimate)
             .max_gas()
-            .transact()
+            .with_signer(attacker.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         // ft_transfer_call resolves now that the yield has fired.
-        let _result = status.await?.into_result()?;
+        let _result = transfer
+            .fetch_from(&env.node.network)
+            .await?
+            .into_result()?;
 
         // ── Verification ───────────────────────────────────────────────────
 
@@ -284,10 +333,11 @@ mod tests {
         // *where* the refund is decided (pre-check rejection in resume vs.
         // storage-check failure inside `init_transfer_internal`).
         let attacker_balance: U128 = nzec_token
-            .view("ft_balance_of")
-            .args_json(json!({ "account_id": attacker.id() }))
+            .call_function("ft_balance_of", json!({ "account_id": attacker }))
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(
             attacker_balance.0, attacker_initial_balance,
             "attacker should have received a full ft refund"
@@ -300,18 +350,25 @@ mod tests {
             origin_chain: ChainKind::Near,
             origin_nonce: 1,
         };
-        let view_result = env
+        let err = env
             .bridge_contract
-            .view("get_transfer_message")
-            .args_json(json!({ "transfer_id": transfer_id }))
-            .await;
+            .call_function(
+                "get_transfer_message",
+                json!({ "transfer_id": transfer_id }),
+            )
+            .read_only_raw()
+            .fetch_from(&env.node.network)
+            .await
+            .expect_err(
+                "post-fix: no stale `pending_transfers` entry should remain. \
+                 Pre-fix bug would leave a TransferMessage with the long Zcash \
+                 recipient that could be drained via \
+                 `submit_transfer_to_utxo_chain_connector`.",
+            )
+            .to_string();
         assert!(
-            view_result.is_err(),
-            "post-fix: no stale `pending_transfers` entry should remain. \
-             Pre-fix bug would leave a TransferMessage with the long Zcash \
-             recipient that could be drained via \
-             `submit_transfer_to_utxo_chain_connector`. \
-             Got: {view_result:?}"
+            err.contains("ERR_TRANSFER_NOT_EXIST"),
+            "unexpected error: {err}"
         );
 
         Ok(())
@@ -339,43 +396,56 @@ mod tests {
 
         let required_balance_account: NearToken = env
             .bridge_contract
-            .view("required_balance_for_account")
+            .call_function("required_balance_for_account", ())
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
-        attacker
-            .call(env.bridge_contract.id(), "storage_deposit")
-            .args_json(json!({ "account_id": attacker.id() }))
+            .data;
+        env.bridge_contract
+            .call_function("storage_deposit", json!({ "account_id": attacker }))
+            .transaction()
             .deposit(required_balance_account)
             .max_gas()
-            .transact()
+            .with_signer(attacker.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
-        attacker
-            .call(env.bridge_contract.id(), "storage_deposit")
-            .args_json(json!({ "account_id": env.bridge_contract.id() }))
+        env.bridge_contract
+            .call_function(
+                "storage_deposit",
+                json!({ "account_id": env.bridge_contract.account_id() }),
+            )
+            .transaction()
             .deposit(NearToken::from_millinear(100))
             .max_gas()
-            .transact()
+            .with_signer(attacker.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         // Give attacker tokens on the BTC-side token (the one set up by
         // with_utxo_token).
         let attacker_initial_balance: u128 = 100_000;
-        env.storage_deposit(attacker.id()).await?;
-        env.mint_tokens(attacker.id(), attacker_initial_balance)
-            .await?;
+        env.storage_deposit(&attacker).await?;
+        env.mint_tokens(&attacker, attacker_initial_balance).await?;
         env.bridge_contract
-            .call("set_locked_tokens")
-            .args_json(json!({
-                "args": [{
-                    "chain_kind": ChainKind::Btc,
-                    "token_id": env.token.contract.id(),
-                    "amount": U128(0),
-                }]
-            }))
+            .call_function(
+                "set_locked_tokens",
+                json!({
+                    "args": [{
+                        "chain_kind": ChainKind::Btc,
+                        "token_id": env.token.contract.account_id(),
+                        "amount": U128(0),
+                    }]
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(
+                env.bridge_contract.account_id().clone(),
+                env.node.signer.clone(),
+            )
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
@@ -396,47 +466,57 @@ mod tests {
         };
 
         let storage_account_data = TransferMessageStorageAccount {
-            token: OmniAddress::Near(env.token.contract.id().clone()),
+            token: OmniAddress::Near(env.token.contract.account_id().clone()),
             amount: U128(transfer_amount),
             recipient: recipient.clone(),
             fee: Fee::default(),
-            sender: OmniAddress::Near(attacker.id().clone()),
+            sender: OmniAddress::Near(attacker.clone()),
             msg: String::new(),
         };
         let virtual_acct_id = storage_account_data.id(None);
 
         let placeholder_estimate: NearToken = env
             .bridge_contract
-            .view("required_balance_for_init_transfer")
-            .args_json(json!({}))
+            .call_function("required_balance_for_init_transfer", json!({}))
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
 
-        let status = attacker
-            .call(env.token.contract.id(), "ft_transfer_call")
-            .args_json(json!({
-                "receiver_id": env.bridge_contract.id(),
-                "amount": U128(transfer_amount),
-                "memo": None::<String>,
-                "msg": serde_json::to_string(&BridgeOnTransferMsg::InitTransfer(init_msg))?,
-            }))
+        let transfer = env.node.send_yielding(env
+            .token
+            .contract
+            .call_function(
+                "ft_transfer_call",
+                json!({
+                    "receiver_id": env.bridge_contract.account_id(),
+                    "amount": U128(transfer_amount),
+                    "memo": None::<String>,
+                    "msg": serde_json::to_string(&BridgeOnTransferMsg::InitTransfer(init_msg))?,
+                }),
+            )
+            .transaction()
             .deposit(NearToken::from_yoctonear(1))
             .max_gas()
-            .transact_async()
+            .with_signer(attacker.clone(), env.node.signer.clone()))
             .await?;
 
-        env.worker.fast_forward(5).await?;
+        env.node.sandbox.fast_forward(5).await?;
 
-        attacker
-            .call(env.bridge_contract.id(), "storage_deposit")
-            .args_json(json!({ "account_id": virtual_acct_id }))
+        env.bridge_contract
+            .call_function("storage_deposit", json!({ "account_id": virtual_acct_id }))
+            .transaction()
             .deposit(placeholder_estimate)
             .max_gas()
-            .transact()
+            .with_signer(attacker.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
-        let _result = status.await?.into_result()?;
+        let _result = transfer
+            .fetch_from(&env.node.network)
+            .await?
+            .into_result()?;
 
         // For BTC: the storage check in init_transfer_internal succeeded, so
         // the transfer was fully accepted — the bridge KEEPS the transferred
@@ -444,10 +524,11 @@ mod tests {
         let attacker_balance: U128 = env
             .token
             .contract
-            .view("ft_balance_of")
-            .args_json(json!({ "account_id": attacker.id() }))
+            .call_function("ft_balance_of", json!({ "account_id": attacker }))
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(
             attacker_balance.0,
             attacker_initial_balance - transfer_amount,
@@ -460,15 +541,19 @@ mod tests {
         // we can sign / process it normally.
         let queued: TransferMessage = env
             .bridge_contract
-            .view("get_transfer_message")
-            .args_json(json!({
-                "transfer_id": TransferId {
-                    origin_chain: ChainKind::Near,
-                    origin_nonce: 1,
-                }
-            }))
+            .call_function(
+                "get_transfer_message",
+                json!({
+                    "transfer_id": TransferId {
+                        origin_chain: ChainKind::Near,
+                        origin_nonce: 1,
+                    }
+                }),
+            )
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(queued.amount, U128(transfer_amount));
 
         // Suppress the unused-import warning if account_n is never needed.

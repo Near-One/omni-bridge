@@ -2,10 +2,10 @@
 mod tests {
     use std::str::FromStr;
 
+    use near_api::{AccountId, Contract, NearToken, Signer};
     use near_sdk::json_types::{Base64VecU8, U128};
     use near_sdk::serde_json::json;
     use near_sdk::{borsh, json_types::Base58CryptoHash, CryptoHash};
-    use near_workspaces::{types::NearToken, AccountId};
     use omni_types::locker_args::{FinTransferArgs, StorageDepositAction};
     use omni_types::prover_result::InitTransferMessage;
     use omni_types::prover_result::ProverResult;
@@ -13,6 +13,7 @@ mod tests {
     use omni_types::{BasicMetadata, ChainKind, OmniAddress};
     use rstest::rstest;
 
+    use crate::environment::Node;
     use crate::helpers::tests::{
         abs_factory_address, account_n, aptos_factory_address, arb_factory_address,
         arb_token_address, avax_factory_address, base_factory_address, base_token_address,
@@ -33,8 +34,8 @@ mod tests {
     }
 
     struct TestEnv {
-        worker: near_workspaces::Worker<near_workspaces::network::Sandbox>,
-        locker_contract: near_workspaces::Contract,
+        node: Node,
+        locker_contract: Contract,
         token_account_id: AccountId,
         init_token_address: OmniAddress,
         factory_contract_address: OmniAddress,
@@ -42,8 +43,8 @@ mod tests {
     }
 
     struct DeployEnv {
-        worker: near_workspaces::Worker<near_workspaces::network::Sandbox>,
-        locker_contract: near_workspaces::Contract,
+        node: Node,
+        locker_contract: Contract,
         init_token_address: OmniAddress,
         factory_contract_address: OmniAddress,
         token_metadata: BasicMetadata,
@@ -61,38 +62,46 @@ mod tests {
             token_deployer_wasm: Vec<u8>,
             mock_global_contract_deployer_wasm: Vec<u8>,
         ) -> anyhow::Result<Self> {
-            let worker = near_workspaces::sandbox().await?;
+            let node = Node::start().await?;
 
             // setup locker
-            let locker_contract = worker.dev_deploy(&locker_wasm).await?;
+            let locker_contract = node.deploy("bridge", &locker_wasm).await?;
             locker_contract
-                .call("new")
-                .args_json(json!({
-                    "mpc_signer": "mpc.testnet",
-                    "nonce": U128(0),
-                    "wnear_account_id": "wnear.testnet",
-                    "btc_connector": "brg-dev.testnet",
-                }))
+                .call_function(
+                    "new",
+                    json!({
+                        "mpc_signer": "mpc.testnet",
+                        "nonce": U128(0),
+                        "wnear_account_id": "wnear.testnet",
+                        "btc_connector": "brg-dev.testnet",
+                    }),
+                )
+                .transaction()
                 .max_gas()
-                .transact()
+                .with_signer(locker_contract.account_id().clone(), node.signer.clone())
+                .send_to(&node.network)
                 .await?
                 .into_result()?;
 
-            let prover = worker.dev_deploy(&mock_prover_wasm).await?;
+            let prover = node.deploy("prover", &mock_prover_wasm).await?;
 
             for chain in ["Eth", "Base", "Arb", "Bnb", "Pol", "Sol"] {
                 locker_contract
-                    .call("add_prover")
-                    .args_json(json!({ "chain": chain, "account_id": prover.id() }))
+                    .call_function(
+                        "add_prover",
+                        json!({ "chain": chain, "account_id": prover.account_id() }),
+                    )
+                    .transaction()
                     .max_gas()
-                    .transact()
+                    .with_signer(locker_contract.account_id().clone(), node.signer.clone())
+                    .send_to(&node.network)
                     .await?
                     .into_result()?;
             }
 
             // Deploy global omni token contract
             let omni_token_code_hash = TestEnv::deploy_global_omni_token(
-                &worker,
+                &node,
                 &omni_token_wasm,
                 &mock_global_contract_deployer_wasm,
             )
@@ -100,36 +109,37 @@ mod tests {
             let global_code_hash = Base58CryptoHash::from(omni_token_code_hash);
 
             // Setup token deployer
-            let token_deployer = worker
-                .create_tla_and_deploy(
-                    account_n(1),
-                    worker.generate_dev_account_credentials().1,
-                    &token_deployer_wasm,
-                )
-                .await?
-                .unwrap();
+            let token_deployer = node.deploy("token-deployer", &token_deployer_wasm).await?;
 
             token_deployer
-                .call("new")
-                .args_json(json!({
-                    "controller": locker_contract.id(),
-                    "dao": AccountId::from_str("dao.near").unwrap(),
-                    "global_code_hash": global_code_hash,
-                }))
+                .call_function(
+                    "new",
+                    json!({
+                        "controller": locker_contract.account_id(),
+                        "dao": AccountId::from_str("dao.near").unwrap(),
+                        "global_code_hash": global_code_hash,
+                    }),
+                )
+                .transaction()
                 .max_gas()
-                .transact()
+                .with_signer(token_deployer.account_id().clone(), node.signer.clone())
+                .send_to(&node.network)
                 .await?
                 .into_result()?;
 
             // Configure locker
             locker_contract
-                .call("add_token_deployer")
-                .args_json(json!({
-                    "chain": init_token_address.get_chain(),
-                    "account_id": token_deployer.id(),
-                }))
+                .call_function(
+                    "add_token_deployer",
+                    json!({
+                        "chain": init_token_address.get_chain(),
+                        "account_id": token_deployer.account_id(),
+                    }),
+                )
+                .transaction()
                 .max_gas()
-                .transact()
+                .with_signer(locker_contract.account_id().clone(), node.signer.clone())
+                .send_to(&node.network)
                 .await?
                 .into_result()?;
 
@@ -150,17 +160,21 @@ mod tests {
             };
 
             locker_contract
-                .call("add_factory")
-                .args_json(json!({
-                    "address": factory_contract_address,
-                }))
+                .call_function(
+                    "add_factory",
+                    json!({
+                        "address": factory_contract_address,
+                    }),
+                )
+                .transaction()
                 .max_gas()
-                .transact()
+                .with_signer(locker_contract.account_id().clone(), node.signer.clone())
+                .send_to(&node.network)
                 .await?
                 .into_result()?;
 
             Ok(Self {
-                worker,
+                node,
                 locker_contract,
                 init_token_address,
                 factory_contract_address,
@@ -175,7 +189,7 @@ mod tests {
             deploy_initiator_index: u8,
         ) -> anyhow::Result<AccountId> {
             TestEnv::deploy_token(
-                &self.worker,
+                &self.node,
                 &self.locker_contract,
                 &self.init_token_address,
                 &self.factory_contract_address,
@@ -189,7 +203,7 @@ mod tests {
 
         fn into_test_env(self, token_account_id: AccountId) -> TestEnv {
             TestEnv {
-                worker: self.worker,
+                node: self.node,
                 locker_contract: self.locker_contract,
                 token_account_id,
                 init_token_address: self.init_token_address,
@@ -327,30 +341,40 @@ mod tests {
         }
 
         async fn deploy_global_omni_token(
-            worker: &near_workspaces::Worker<near_workspaces::network::Sandbox>,
+            node: &Node,
             omni_token_wasm: &[u8],
             mock_global_contract_deployer_wasm: &[u8],
         ) -> anyhow::Result<CryptoHash> {
-            let mock_global_contract_deployer = worker
-                .dev_deploy(mock_global_contract_deployer_wasm)
+            let mock_global_contract_deployer = node
+                .deploy("global-deployer", mock_global_contract_deployer_wasm)
                 .await?;
 
-            let omni_token_global_contract_id: AccountId =
-                format!("omni-token-global.{}", mock_global_contract_deployer.id()).parse()?;
+            let omni_token_global_contract_id: AccountId = format!(
+                "omni-token-global.{}",
+                mock_global_contract_deployer.account_id()
+            )
+            .parse()?;
             let omni_token_code_hash = wasm_code_hash(omni_token_wasm);
 
             mock_global_contract_deployer
-                .call("deploy_global_contract")
-                .args_json((
-                    Base64VecU8::from(omni_token_wasm.to_vec()),
-                    &omni_token_global_contract_id,
-                ))
+                .call_function(
+                    "deploy_global_contract",
+                    (
+                        Base64VecU8::from(omni_token_wasm.to_vec()),
+                        &omni_token_global_contract_id,
+                    ),
+                )
+                .transaction()
                 .max_gas()
                 .deposit(
                     GLOBAL_STORAGE_COST_PER_BYTE
                         .saturating_mul(omni_token_wasm.len().try_into().unwrap()),
                 )
-                .transact()
+                .with_signer(
+                    mock_global_contract_deployer.account_id().clone(),
+                    node.signer.clone(),
+                )
+                .send_to(&node.network)
                 .await?
                 .into_result()?;
 
@@ -359,8 +383,8 @@ mod tests {
 
         #[allow(clippy::too_many_arguments)]
         async fn deploy_token(
-            worker: &near_workspaces::Worker<near_workspaces::network::Sandbox>,
-            locker: &near_workspaces::Contract,
+            node: &Node,
+            locker: &Contract,
             init_token_address: &OmniAddress,
             factoty_contract_address: &OmniAddress,
             token_metadata: &BasicMetadata,
@@ -368,18 +392,16 @@ mod tests {
             deposit_strategy: DepositStrategy,
             deploy_initiator_index: u8,
         ) -> anyhow::Result<AccountId> {
-            let token_deploy_initiator = worker
-                .create_tla(
-                    account_n(deploy_initiator_index),
-                    worker.generate_dev_account_credentials().1,
-                )
-                .await?
-                .unwrap();
+            let token_deploy_initiator = node
+                .create_account(account_n(deploy_initiator_index))
+                .await?;
 
             let required_storage: NearToken = locker
-                .view("required_balance_for_deploy_token")
+                .call_function("required_balance_for_deploy_token", ())
+                .read_only()
+                .fetch_from(&node.network)
                 .await?
-                .json()?;
+                .data;
             let deploy_deposit = match deposit_strategy {
                 DepositStrategy::WithBuffer => Self::deposit_with_metadata_buffer(
                     required_storage,
@@ -392,78 +414,88 @@ mod tests {
             if init_token_address == &OmniAddress::new_zero(init_token_address.get_chain()).unwrap()
             {
                 locker
-                    .call("deploy_native_token")
-                    .args_json(json!({
-                        "chain_kind": init_token_address.get_chain(),
-                        "name": token_metadata.name,
-                        "symbol": token_metadata.symbol,
-                        "decimals": token_metadata.decimals,
-                    }))
+                    .call_function(
+                        "deploy_native_token",
+                        json!({
+                            "chain_kind": init_token_address.get_chain(),
+                            "name": token_metadata.name,
+                            "symbol": token_metadata.symbol,
+                            "decimals": token_metadata.decimals,
+                        }),
+                    )
+                    .transaction()
                     .deposit(deploy_deposit)
                     .max_gas()
-                    .transact()
+                    .with_signer(locker.account_id().clone(), node.signer.clone())
+                    .send_to(&node.network)
                     .await?
                     .into_result()?;
             } else {
                 locker
-                    .call("acl_grant_role")
-                    .args_json(json!({
-                        "role": "TokenDeployer",
-                        "account_id": token_deploy_initiator.id(),
-                    }))
+                    .call_function(
+                        "acl_grant_role",
+                        json!({
+                            "role": "TokenDeployer",
+                            "account_id": token_deploy_initiator,
+                        }),
+                    )
+                    .transaction()
                     .max_gas()
-                    .transact()
+                    .with_signer(locker.account_id().clone(), node.signer.clone())
+                    .send_to(&node.network)
                     .await?
                     .into_result()?;
 
-                token_deploy_initiator
-                    .call(locker.id(), "deploy_token")
-                    .args_borsh(get_test_deploy_token_args(
-                        init_token_address,
-                        factoty_contract_address,
-                        token_metadata,
-                    ))
+                locker
+                    .call_function_borsh(
+                        "deploy_token",
+                        get_test_deploy_token_args(
+                            init_token_address,
+                            factoty_contract_address,
+                            token_metadata,
+                        ),
+                    )
+                    .transaction()
                     .deposit(deploy_deposit)
                     .max_gas()
-                    .transact()
+                    .with_signer(token_deploy_initiator.clone(), node.signer.clone())
+                    .send_to(&node.network)
                     .await?
                     .into_result()?;
             }
 
             let token_account_id: AccountId = locker
-                .view("get_token_id")
-                .args_json(json!({
-                    "address": init_token_address
-                }))
+                .call_function(
+                    "get_token_id",
+                    json!({
+                        "address": init_token_address
+                    }),
+                )
+                .read_only()
+                .fetch_from(&node.network)
                 .await?
-                .json()?;
+                .data;
 
             Ok(token_account_id)
         }
 
         // Helper to create and register a new account
-        async fn create_registered_account(
-            &self,
-            account_num: u8,
-        ) -> anyhow::Result<near_workspaces::Account> {
-            let account = self
-                .worker
-                .create_tla(
-                    account_n(account_num),
-                    self.worker.generate_dev_account_credentials().1,
-                )
-                .await?
-                .unwrap();
+        async fn create_registered_account(&self, account_num: u8) -> anyhow::Result<AccountId> {
+            let account = self.node.create_account(account_n(account_num)).await?;
 
-            account
-                .call(&self.token_account_id, "storage_deposit")
-                .args_json(json!({
-                    "account_id": Some(account.id()),
-                    "registration_only": Some(true),
-                }))
+            Contract(self.token_account_id.clone())
+                .call_function(
+                    "storage_deposit",
+                    json!({
+                        "account_id": account,
+                        "registration_only": true,
+                    }),
+                )
+                .transaction()
                 .deposit(NEP141_DEPOSIT)
                 .max_gas()
-                .transact()
+                .with_signer(account.clone(), self.node.signer.clone())
+                .send_to(&self.node.network)
                 .await?
                 .into_result()?;
 
@@ -514,11 +546,12 @@ mod tests {
             .await?
         };
 
-        let fetched_metadata: BasicMetadata = env
-            .worker
-            .view(&env.token_account_id, "ft_metadata")
+        let fetched_metadata: BasicMetadata = Contract(env.token_account_id.clone())
+            .call_function("ft_metadata", ())
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
 
         assert_eq!(env.token_metadata.name, fetched_metadata.name);
         assert_eq!(env.token_metadata.symbol, fetched_metadata.symbol);
@@ -554,11 +587,12 @@ mod tests {
         )
         .await?;
 
-        let fetched_metadata: BasicMetadata = env
-            .worker
-            .view(&env.token_account_id, "ft_metadata")
+        let fetched_metadata: BasicMetadata = Contract(env.token_account_id.clone())
+            .call_function("ft_metadata", ())
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
 
         assert_eq!(fetched_metadata.name, huge_name);
         assert_eq!(fetched_metadata.symbol, huge_symbol);
@@ -602,11 +636,9 @@ mod tests {
         };
 
         let err_string = err.to_string();
+        // The deployment failed, so the bridge rolled back the token registration.
         assert!(
-            err_string.contains("LackBalance")
-                || err_string.contains("AccountDoesNotExist")
-                || err_string.contains("doesn't exist")
-                || err_string.contains("unable to fulfill the query request"),
+            err_string.contains("ERR_TOKEN_NOT_REGISTERED"),
             "unexpected error for insufficient deposit: {err_string}"
         );
 
@@ -616,11 +648,12 @@ mod tests {
 
         let env = deploy_env.into_test_env(token_account_id);
 
-        let fetched_metadata: BasicMetadata = env
-            .worker
-            .view(&env.token_account_id, "ft_metadata")
+        let fetched_metadata: BasicMetadata = Contract(env.token_account_id.clone())
+            .call_function("ft_metadata", ())
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
 
         assert_eq!(fetched_metadata.name, token_metadata.name);
         assert_eq!(fetched_metadata.symbol, token_metadata.symbol);
@@ -654,33 +687,42 @@ mod tests {
         )
         .await?;
 
-        let fetched_metadata: BasicMetadata = env
-            .worker
-            .view(&env.token_account_id, "ft_metadata")
+        let fetched_metadata: BasicMetadata = Contract(env.token_account_id.clone())
+            .call_function("ft_metadata", ())
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
 
         assert_eq!(env.token_metadata.name, fetched_metadata.name);
         assert_eq!(env.token_metadata.symbol, fetched_metadata.symbol);
         assert_eq!(env.token_metadata.decimals, fetched_metadata.decimals);
 
         env.locker_contract
-            .call("set_token_metadata")
-            .args_json(json!({
-                "address": env.init_token_address,
-                "name": "New Token Name",
-                "symbol": "NEW"
-            }))
+            .call_function(
+                "set_token_metadata",
+                json!({
+                    "address": env.init_token_address,
+                    "name": "New Token Name",
+                    "symbol": "NEW"
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(
+                env.locker_contract.account_id().clone(),
+                env.node.signer.clone(),
+            )
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
-        let updated_metadata: BasicMetadata = env
-            .worker
-            .view(&env.token_account_id, "ft_metadata")
+        let updated_metadata: BasicMetadata = Contract(env.token_account_id.clone())
+            .call_function("ft_metadata", ())
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
 
         assert_eq!(updated_metadata.name, "New Token Name");
         assert_eq!(updated_metadata.symbol, "NEW");
@@ -735,6 +777,7 @@ mod tests {
         let amount = U128(1_000_000_000_000_000_000_000_000);
 
         fake_finalize_transfer(
+            &env.node,
             &env.locker_contract,
             &env.token_account_id,
             &recipient,
@@ -744,20 +787,24 @@ mod tests {
         )
         .await?;
 
-        let balance: U128 = env
-            .worker
-            .view(&env.token_account_id, "ft_balance_of")
-            .args_json(json!({
-                "account_id": recipient.id(),
-            }))
+        let balance: U128 = Contract(env.token_account_id.clone())
+            .call_function(
+                "ft_balance_of",
+                json!({
+                    "account_id": recipient,
+                }),
+            )
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
 
-        let total_supply: U128 = env
-            .worker
-            .view(&env.token_account_id, "ft_total_supply")
+        let total_supply: U128 = Contract(env.token_account_id.clone())
+            .call_function("ft_total_supply", ())
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
 
         assert_eq!(
             balance, amount,
@@ -818,6 +865,7 @@ mod tests {
 
         // Mint tokens to sender
         fake_finalize_transfer(
+            &env.node,
             &env.locker_contract,
             &env.token_account_id,
             &sender,
@@ -828,42 +876,53 @@ mod tests {
         .await?;
 
         // Transfer tokens
-        sender
-            .call(&env.token_account_id, "ft_transfer")
-            .args_json(json!({
-                "receiver_id": receiver.id(),
-                "amount": amount,
-            }))
+        Contract(env.token_account_id.clone())
+            .call_function(
+                "ft_transfer",
+                json!({
+                    "receiver_id": receiver,
+                    "amount": amount,
+                }),
+            )
+            .transaction()
             .deposit(NearToken::from_yoctonear(1))
             .max_gas()
-            .transact()
+            .with_signer(sender.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         // Verify balances
-        let sender_balance: U128 = env
-            .worker
-            .view(&env.token_account_id, "ft_balance_of")
-            .args_json(json!({
-                "account_id": sender.id(),
-            }))
+        let sender_balance: U128 = Contract(env.token_account_id.clone())
+            .call_function(
+                "ft_balance_of",
+                json!({
+                    "account_id": sender,
+                }),
+            )
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
 
-        let receiver_balance: U128 = env
-            .worker
-            .view(&env.token_account_id, "ft_balance_of")
-            .args_json(json!({
-                "account_id": receiver.id(),
-            }))
+        let receiver_balance: U128 = Contract(env.token_account_id.clone())
+            .call_function(
+                "ft_balance_of",
+                json!({
+                    "account_id": receiver,
+                }),
+            )
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
 
-        let total_supply: U128 = env
-            .worker
-            .view(&env.token_account_id, "ft_total_supply")
+        let total_supply: U128 = Contract(env.token_account_id.clone())
+            .call_function("ft_total_supply", ())
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
 
         assert_eq!(sender_balance, U128(0), "Sender balance should be 0");
         assert_eq!(
@@ -885,18 +944,24 @@ mod tests {
         omni_token_wasm: Vec<u8>,
         mock_global_contract_deployer_wasm: Vec<u8>,
     ) -> anyhow::Result<()> {
-        let worker = near_workspaces::sandbox().await?;
+        let node = Node::start().await?;
 
         let legacy_token_deployer = std::fs::read(PREV_TOKEN_DEPLOYER_WASM_FILEPATH).unwrap();
-        let deployer_account = worker.dev_deploy(&legacy_token_deployer).await?;
+        let deployer_account = node
+            .deploy("token-deployer", &legacy_token_deployer)
+            .await?;
 
         let legacy_init_res = deployer_account
-            .call("new")
-            .args_json(json!({
-                "prover_account": "prover.testnet",
-                "locker_address": "0000000000000000000000000000000000000000"
-            }))
-            .transact()
+            .call_function(
+                "new",
+                json!({
+                    "prover_account": "prover.testnet",
+                    "locker_address": "0000000000000000000000000000000000000000"
+                }),
+            )
+            .transaction()
+            .with_signer(deployer_account.account_id().clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?;
 
         assert!(
@@ -904,31 +969,36 @@ mod tests {
             "Failed to initialize legacy contract"
         );
 
-        let tokens: Vec<String> = deployer_account.view("get_tokens").await?.json()?;
+        let tokens: Vec<String> = deployer_account
+            .call_function("get_tokens", ())
+            .read_only()
+            .fetch_from(&node.network)
+            .await?
+            .data;
         assert!(tokens.is_empty());
 
         let omni_token_code_hash = TestEnv::deploy_global_omni_token(
-            &worker,
+            &node,
             &omni_token_wasm,
             &mock_global_contract_deployer_wasm,
         )
         .await?;
         let global_code_hash = Base58CryptoHash::from(omni_token_code_hash);
 
-        let upgrade_res = deployer_account
-            .as_account()
-            .deploy(&token_deployer_wasm)
+        node.upgrade(deployer_account.account_id(), &token_deployer_wasm)
             .await?;
 
-        assert!(upgrade_res.is_success(), "Failed to upgrade contract code");
-
         let migrate_res = deployer_account
-            .call("migrate")
-            .args_json(json!({
-                "global_code_hash": global_code_hash
-            }))
+            .call_function(
+                "migrate",
+                json!({
+                    "global_code_hash": global_code_hash
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(deployer_account.account_id().clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?;
 
         assert!(
@@ -938,9 +1008,11 @@ mod tests {
         );
 
         let stored_global_code_hash: Base58CryptoHash = deployer_account
-            .view("get_global_code_hash")
+            .call_function("get_global_code_hash", ())
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
+            .data;
 
         assert_eq!(
             CryptoHash::from(stored_global_code_hash),
@@ -948,11 +1020,14 @@ mod tests {
             "Migration did not correctly set the global token code hash"
         );
 
-        let legacy_call_attempt = deployer_account.view("get_tokens").await;
-        assert!(
-            legacy_call_attempt.is_err(),
-            "Legacy method should no longer exist"
-        );
+        let err = deployer_account
+            .call_function("get_tokens", ())
+            .read_only_raw()
+            .fetch_from(&node.network)
+            .await
+            .expect_err("Legacy method should no longer exist")
+            .to_string();
+        assert!(err.contains("MethodNotFound"), "unexpected error: {err}");
 
         Ok(())
     }
@@ -980,12 +1055,12 @@ mod tests {
         let mint_amount = U128(1_000_000_000_000_000_000);
 
         // Ensure the token account has enough NEAR balance for code upgrade
-        let root = env.worker.root_account()?;
-        root.transfer_near(&env.token_account_id, NearToken::from_near(20))
-            .await?
-            .into_result()?;
+        env.node
+            .send_near(&env.token_account_id, NearToken::from_near(20))
+            .await?;
 
         fake_finalize_transfer(
+            &env.node,
             &env.locker_contract,
             &env.token_account_id,
             &recipient,
@@ -995,57 +1070,62 @@ mod tests {
         )
         .await?;
 
-        let balance_before: U128 = env
-            .worker
-            .view(&env.token_account_id, "ft_balance_of")
-            .args_json(json!({
-            "account_id": recipient.id(),
-            }))
+        let balance_before: U128 = Contract(env.token_account_id.clone())
+            .call_function(
+                "ft_balance_of",
+                json!({
+                "account_id": recipient,
+                }),
+            )
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
 
-        let sk = near_workspaces::types::SecretKey::from_random(
-            near_workspaces::types::KeyType::ED25519,
-        );
+        let sk = near_api::signer::generate_secret_key()?;
         let pk = sk.public_key();
 
-        env.locker_contract
-            .as_account()
-            .call(&env.token_account_id, "attach_full_access_key")
-            .args_json(json!({ "public_key": pk }))
+        Contract(env.token_account_id.clone())
+            .call_function("attach_full_access_key", json!({ "public_key": pk }))
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(
+                env.locker_contract.account_id().clone(),
+                env.node.signer.clone(),
+            )
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
-        let token_account = near_workspaces::Account::from_secret_key(
-            env.token_account_id.clone(),
-            sk,
-            &env.worker,
-        );
+        let token_signer = Signer::from_secret_key(sk)?;
 
-        token_account
-            .call(&env.token_account_id, "migrate")
-            .args_json(json!({ "from_version": 3u32 }))
+        Contract(env.token_account_id.clone())
+            .call_function("migrate", json!({ "from_version": 3u32 }))
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(env.token_account_id.clone(), token_signer)
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
-        let balance_after: U128 = env
-            .worker
-            .view(&env.token_account_id, "ft_balance_of")
-            .args_json(json!({
-                "account_id": recipient.id(),
-            }))
+        let balance_after: U128 = Contract(env.token_account_id.clone())
+            .call_function(
+                "ft_balance_of",
+                json!({
+                    "account_id": recipient,
+                }),
+            )
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
 
-        let is_using_global_token: bool = env
-            .worker
-            .view(&env.token_account_id, "is_using_global_token")
+        let is_using_global_token: bool = Contract(env.token_account_id.clone())
+            .call_function("is_using_global_token", ())
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
 
         assert_eq!(balance_after, balance_before);
         assert!(is_using_global_token);
@@ -1059,20 +1139,11 @@ mod tests {
         omni_token_wasm: Vec<u8>,
         mock_global_contract_deployer_wasm: Vec<u8>,
     ) -> anyhow::Result<()> {
-        let worker = near_workspaces::sandbox().await?;
-        let root = worker.root_account()?;
-
-        let token_account = root
-            .create_subaccount("non-global-token")
-            .initial_balance(NearToken::from_near(10))
-            .transact()
-            .await?
-            .into_result()?;
-
-        let token_contract = token_account
-            .deploy(&omni_token_wasm)
-            .await?
-            .into_result()?;
+        let node = Node::start().await?;
+        let controller = node.create_account(account_n(1)).await?;
+        let token_contract = node
+            .deploy(&format!("non-global-token.{controller}"), &omni_token_wasm)
+            .await?;
 
         let metadata = BasicMetadata {
             name: "Local Token".to_string(),
@@ -1080,96 +1151,144 @@ mod tests {
             decimals: 18,
         };
 
-        root.call(token_contract.id(), "new")
-            .args_json(json!({
-                "controller": root.id(),
-                "metadata": metadata.clone(),
-            }))
+        token_contract
+            .call_function(
+                "new",
+                json!({
+                    "controller": controller,
+                    "metadata": metadata.clone(),
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(controller.clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()?;
 
-        let is_using_global_token: bool =
-            token_contract.view("is_using_global_token").await?.json()?;
+        let is_using_global_token: bool = token_contract
+            .call_function("is_using_global_token", ())
+            .read_only()
+            .fetch_from(&node.network)
+            .await?
+            .data;
 
         assert!(!is_using_global_token);
 
-        root.call(token_contract.id(), "storage_deposit")
-            .args_json(json!({
-                "account_id": root.id(),
-                "registration_only": Some(true),
-            }))
+        token_contract
+            .call_function(
+                "storage_deposit",
+                json!({
+                    "account_id": controller,
+                    "registration_only": Some(true),
+                }),
+            )
+            .transaction()
             .deposit(NEP141_DEPOSIT)
             .max_gas()
-            .transact()
+            .with_signer(controller.clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()?;
 
         let mint_amount = U128(250);
 
-        root.call(token_contract.id(), "mint")
-            .args_json(json!({
-                "account_id": root.id(),
-                "amount": mint_amount,
-                "msg": Option::<String>::None,
-            }))
+        token_contract
+            .call_function(
+                "mint",
+                json!({
+                    "account_id": controller,
+                    "amount": mint_amount,
+                    "msg": Option::<String>::None,
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(controller.clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()?;
 
         let balance_before: U128 = token_contract
-            .view("ft_balance_of")
-            .args_json(json!({
-                "account_id": root.id(),
-            }))
+            .call_function(
+                "ft_balance_of",
+                json!({
+                    "account_id": controller,
+                }),
+            )
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
+            .data;
 
         let omni_token_code_hash = wasm_code_hash(&omni_token_wasm);
 
-        let mock_global_contract_deployer = worker
-            .dev_deploy(&mock_global_contract_deployer_wasm)
+        let mock_global_contract_deployer = node
+            .deploy("global-deployer", &mock_global_contract_deployer_wasm)
             .await?;
 
-        let omni_token_global_contract_id: AccountId =
-            format!("omni-token-global.{}", mock_global_contract_deployer.id()).parse()?;
+        let omni_token_global_contract_id: AccountId = format!(
+            "omni-token-global.{}",
+            mock_global_contract_deployer.account_id()
+        )
+        .parse()?;
 
         mock_global_contract_deployer
-            .call("deploy_global_contract")
-            .args_json((
-                Base64VecU8::from(omni_token_wasm.clone()),
-                &omni_token_global_contract_id,
-            ))
+            .call_function(
+                "deploy_global_contract",
+                (
+                    Base64VecU8::from(omni_token_wasm.clone()),
+                    &omni_token_global_contract_id,
+                ),
+            )
+            .transaction()
             .max_gas()
             .deposit(
                 GLOBAL_STORAGE_COST_PER_BYTE
                     .saturating_mul(omni_token_wasm.len().try_into().unwrap()),
             )
-            .transact()
+            .with_signer(
+                mock_global_contract_deployer.account_id().clone(),
+                node.signer.clone(),
+            )
+            .send_to(&node.network)
             .await?
             .into_result()?;
 
-        root.call(token_contract.id(), "upgrade_and_migrate")
-            .args(omni_token_code_hash.to_vec())
+        token_contract
+            .call_function_raw("upgrade_and_migrate", omni_token_code_hash.to_vec())
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(controller.clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()?;
 
         let balance_after: U128 = token_contract
-            .view("ft_balance_of")
-            .args_json(json!({
-                "account_id": root.id(),
-            }))
+            .call_function(
+                "ft_balance_of",
+                json!({
+                    "account_id": controller,
+                }),
+            )
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
+            .data;
 
-        let migrated_metadata: BasicMetadata = token_contract.view("ft_metadata").await?.json()?;
+        let migrated_metadata: BasicMetadata = token_contract
+            .call_function("ft_metadata", ())
+            .read_only()
+            .fetch_from(&node.network)
+            .await?
+            .data;
 
-        let is_using_global_token: bool =
-            token_contract.view("is_using_global_token").await?.json()?;
+        let is_using_global_token: bool = token_contract
+            .call_function("is_using_global_token", ())
+            .read_only()
+            .fetch_from(&node.network)
+            .await?
+            .data;
 
         assert_eq!(balance_after, balance_before);
         assert_eq!(migrated_metadata.name, metadata.name);
@@ -1181,9 +1300,10 @@ mod tests {
     }
 
     async fn fake_finalize_transfer(
-        locker_contract: &near_workspaces::Contract,
+        node: &Node,
+        locker_contract: &Contract,
         token_account_id: &AccountId,
-        recipient: &near_workspaces::Account,
+        recipient: &AccountId,
         token_address: OmniAddress,
         emitter_address: OmniAddress,
         amount: U128,
@@ -1192,39 +1312,45 @@ mod tests {
             OmniAddress::new_zero(token_address.get_chain()).unwrap_or_else(|_| eth_eoa_address());
         let storage_deposit_actions = vec![StorageDepositAction {
             token_id: token_account_id.clone(),
-            account_id: recipient.id().clone(),
+            account_id: recipient.clone(),
             storage_deposit_amount: Some(NEP141_DEPOSIT.as_yoctonear()),
         }];
         let required_balance_for_fin_transfer: NearToken = locker_contract
-            .view("required_balance_for_fin_transfer")
+            .call_function("required_balance_for_fin_transfer", ())
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
+            .data;
         let required_deposit_for_fin_transfer =
             NEP141_DEPOSIT.saturating_add(required_balance_for_fin_transfer);
 
         // Simulate finalization of transfer through locker
         locker_contract
-            .call("fin_transfer")
-            .args_borsh(FinTransferArgs {
-                chain_kind: emitter_address.get_chain(),
-                storage_deposit_actions,
-                prover_args: borsh::to_vec(&ProverResult::InitTransfer(InitTransferMessage {
-                    origin_nonce: 1,
-                    token: token_address,
-                    recipient: OmniAddress::Near(recipient.id().clone()),
-                    amount,
-                    fee: Fee {
-                        fee: U128(0),
-                        native_fee: U128(0),
-                    },
-                    sender,
-                    msg: String::default(),
-                    emitter_address,
-                }))?,
-            })
+            .call_function_borsh(
+                "fin_transfer",
+                FinTransferArgs {
+                    chain_kind: emitter_address.get_chain(),
+                    storage_deposit_actions,
+                    prover_args: borsh::to_vec(&ProverResult::InitTransfer(InitTransferMessage {
+                        origin_nonce: 1,
+                        token: token_address,
+                        recipient: OmniAddress::Near(recipient.clone()),
+                        amount,
+                        fee: Fee {
+                            fee: U128(0),
+                            native_fee: U128(0),
+                        },
+                        sender,
+                        msg: String::default(),
+                        emitter_address,
+                    }))?,
+                },
+            )
+            .transaction()
             .deposit(required_deposit_for_fin_transfer)
             .max_gas()
-            .transact()
+            .with_signer(locker_contract.account_id().clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()?;
 

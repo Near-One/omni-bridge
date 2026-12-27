@@ -1,12 +1,16 @@
 #[cfg(feature = "dogecoin")]
+mod common;
+
+#[cfg(feature = "dogecoin")]
 mod test_dogecoin {
+    use crate::common::TestEnv;
     use btc_types::aux::AuxData;
     use btc_types::contract_args::InitArgs;
     use btc_types::hash::H256;
     use btc_types::header::Header;
     use btc_types::network::Network;
+    use near_sdk::AccountId;
     use near_sdk::NearToken;
-    use near_workspaces::{Account, Contract};
     use serde_json::json;
 
     const STORAGE_DEPOSIT_PER_BLOCK: NearToken = NearToken::from_millinear(500);
@@ -70,33 +74,9 @@ mod test_dogecoin {
         blocks
     }
 
-    /// Grant the `UnrestrictedSubmitBlocks` role to an account so it passes the
-    /// `#[trusted_relayer]` guard on `submit_blocks`. The contract itself is the
-    /// super admin (set during `init`), so it can grant any role.
-    async fn grant_relayer_role(
-        contract: &Contract,
-        account: &Account,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let outcome = contract
-            .call("acl_grant_role")
-            .args_json(json!({
-                "role": "UnrestrictedSubmitBlocks",
-                "account_id": account.id(),
-            }))
-            .transact()
-            .await?;
-        assert!(
-            outcome.is_success(),
-            "Failed to grant role: {:?}",
-            outcome.failures()
-        );
-        Ok(())
-    }
-
-    async fn init_dogecoin_contract() -> Result<(Contract, Account), Box<dyn std::error::Error>> {
-        let sandbox = near_workspaces::sandbox().await?;
+    async fn init_dogecoin_contract() -> Result<TestEnv, Box<dyn std::error::Error>> {
         let wasm = compile_dogecoin_wasm().await;
-        let contract = sandbox.dev_deploy(&wasm).await?;
+        let env = TestEnv::deploy(wasm).await?;
 
         let init_blocks = doge_init_blocks();
         let genesis = init_blocks[0].clone();
@@ -109,40 +89,40 @@ mod test_dogecoin {
             genesis_block: genesis,
         };
 
-        let outcome = contract
-            .call("init")
-            .args_json(json!({ "args": serde_json::to_value(args).unwrap() }))
+        env.contract
+            .call_function(
+                "init",
+                json!({ "args": serde_json::to_value(args).unwrap() }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
-            .await?;
-        assert!(
-            outcome.is_success(),
-            "Init failed: {:?}",
-            outcome.failures()
-        );
+            .with_signer(env.contract.account_id().clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
-        let user_account = sandbox.dev_create_account().await?;
-        grant_relayer_role(&contract, &user_account).await?;
-        bootstrap(&contract, contract.as_account(), &init_blocks[1..]).await?;
-        Ok((contract, user_account))
+        env.grant_relayer_role().await?;
+        bootstrap(&env, env.contract.account_id(), &init_blocks[1..]).await?;
+        Ok(env)
     }
 
     async fn bootstrap(
-        contract: &Contract,
-        relayer: &Account,
+        env: &TestEnv,
+        relayer: &AccountId,
         headers: &[Header],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let headers: Vec<(Header, Option<AuxData>)> =
             headers.iter().map(|h| (h.clone(), None)).collect();
         let num_headers = u128::try_from(headers.len()).unwrap();
-        let outcome = relayer
-            .call(contract.id(), "bootstrap_blocks")
-            .args_borsh(headers)
+        env.contract
+            .call_function_borsh("bootstrap_blocks", headers)
+            .transaction()
             .deposit(STORAGE_DEPOSIT_PER_BLOCK.saturating_mul(num_headers))
             .max_gas()
-            .transact()
-            .await?;
-        assert!(outcome.is_success(), "{:?}", outcome.failures());
+            .with_signer(relayer.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
         Ok(())
     }
 
@@ -340,9 +320,8 @@ mod test_dogecoin {
     async fn test_real_block_submission_succeeds() -> Result<(), Box<dyn std::error::Error>> {
         use btc_types::header::ExtendedHeader;
 
-        let sandbox = near_workspaces::sandbox().await?;
         let wasm = compile_dogecoin_wasm().await;
-        let contract = sandbox.dev_deploy(&wasm).await?;
+        let env = TestEnv::deploy(wasm).await?;
 
         let mut blocks = mainnet_blocks();
         let test_block = blocks.pop().unwrap(); // 5_800_013
@@ -357,44 +336,41 @@ mod test_dogecoin {
             genesis_block: genesis,
         };
 
-        let outcome = contract
-            .call("init")
-            .args_json(json!({ "args": serde_json::to_value(args).unwrap() }))
+        env.contract
+            .call_function(
+                "init",
+                json!({ "args": serde_json::to_value(args).unwrap() }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
-            .await?;
-        assert!(
-            outcome.is_success(),
-            "Init failed: {:?}",
-            outcome.failures()
-        );
+            .with_signer(env.contract.account_id().clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
-        let user_account = sandbox.dev_create_account().await?;
-        grant_relayer_role(&contract, &user_account).await?;
-        bootstrap(&contract, contract.as_account(), &blocks[2..]).await?;
+        env.grant_relayer_role().await?;
+        bootstrap(&env, env.contract.account_id(), &blocks[2..]).await?;
 
         // Submit block 5_800_013 with full PoW + AuxPoW verification.
         let aux_data = build_aux_data_5800013();
         let headers: Vec<(Header, Option<AuxData>)> = vec![(test_block.clone(), Some(aux_data))];
-        let outcome = user_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh(headers)
+        env.contract
+            .call_function_borsh("submit_blocks", headers)
+            .transaction()
             .deposit(STORAGE_DEPOSIT_PER_BLOCK)
             .max_gas()
-            .transact()
-            .await?;
-
-        assert!(
-            outcome.is_success(),
-            "Block submission failed: {:?}",
-            outcome.failures()
-        );
-
-        let last = contract
-            .view("get_last_block_header")
-            .args_json(json!({}))
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
             .await?
-            .json::<ExtendedHeader>()?;
+            .assert_success();
+
+        let last = env
+            .contract
+            .call_function("get_last_block_header", json!({}))
+            .read_only::<ExtendedHeader>()
+            .fetch_from(&env.network)
+            .await?
+            .data;
 
         assert_eq!(last.block_header, test_block);
         assert_eq!(last.block_height, 5_800_013);
@@ -406,23 +382,21 @@ mod test_dogecoin {
     /// Expected: rejected with "Error: Incorrect target." before any AuxPoW checks.
     #[tokio::test]
     async fn test_wrong_target_no_auxpow_rejected() -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_dogecoin_contract().await?;
+        let env = init_dogecoin_contract().await?;
 
         let headers: Vec<(Header, Option<AuxData>)> = vec![(doge_block_wrong_bits(), None)];
-        let outcome = user_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh(headers)
+        let failure = env
+            .contract
+            .call_function_borsh("submit_blocks", headers)
+            .transaction()
             .deposit(STORAGE_DEPOSIT_PER_BLOCK)
             .max_gas()
-            .transact()
-            .await?;
-
-        assert!(
-            format!("{:?}", outcome.failures()[0].clone().into_result())
-                .contains("Error: Incorrect target."),
-            "Expected 'Error: Incorrect target.' but got: {:?}",
-            outcome.failures()
-        );
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_failure()
+            .to_string();
+        assert!(failure.contains("Error: Incorrect target."), "{failure}");
         Ok(())
     }
 
@@ -432,7 +406,7 @@ mod test_dogecoin {
     #[tokio::test]
     async fn test_wrong_target_with_auxpow_rejected_before_auxpow_check(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_dogecoin_contract().await?;
+        let env = init_dogecoin_contract().await?;
 
         let aux_data = AuxData {
             coinbase_tx: vec![],
@@ -443,20 +417,18 @@ mod test_dogecoin {
         };
         let headers: Vec<(Header, Option<AuxData>)> =
             vec![(doge_block_wrong_bits(), Some(aux_data))];
-        let outcome = user_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh(headers)
+        let failure = env
+            .contract
+            .call_function_borsh("submit_blocks", headers)
+            .transaction()
             .deposit(STORAGE_DEPOSIT_PER_BLOCK)
             .max_gas()
-            .transact()
-            .await?;
-
-        assert!(
-            format!("{:?}", outcome.failures()[0].clone().into_result())
-                .contains("Error: Incorrect target."),
-            "Expected 'Error: Incorrect target.' but got: {:?}",
-            outcome.failures()
-        );
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_failure()
+            .to_string();
+        assert!(failure.contains("Error: Incorrect target."), "{failure}");
         Ok(())
     }
 }

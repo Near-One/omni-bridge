@@ -1,24 +1,48 @@
 #[cfg(feature = "bitcoin")]
+mod common;
+
+#[cfg(feature = "bitcoin")]
 mod test_basics {
+    use crate::common::TestEnv;
     use btc_types::contract_args::{
         InitArgs, ProofArgs, ProofArgsV2, TxInclusionInfo, TxInclusionProof,
     };
     use btc_types::hash::H256;
     use btc_types::header::{ExtendedHeader, Header};
+    use near_api::{types::Account, Contract, NearGas};
+    use near_sandbox::config::DEFAULT_GENESIS_ACCOUNT;
+    use near_sdk::AccountId;
     use near_sdk::NearToken;
-    use near_workspaces::{Account, Contract};
     use serde_json::json;
     use std::fs::File;
     use std::io::BufReader;
 
     const STORAGE_DEPOSIT_PER_BLOCK: NearToken = NearToken::from_millinear(500);
 
-    async fn stable_balance(
-        sandbox: &near_workspaces::Worker<near_workspaces::network::Sandbox>,
-        account: &Account,
-    ) -> Result<NearToken, Box<dyn std::error::Error>> {
-        sandbox.fast_forward(1).await?;
-        Ok(account.view_account().await?.balance)
+    async fn view_contract(env: &TestEnv) -> Result<Account, Box<dyn std::error::Error>> {
+        let account = near_api::Account(env.contract.account_id().clone())
+            .view()
+            .fetch_from(&env.network)
+            .await?;
+        Ok(account.data)
+    }
+
+    async fn stable_balance(env: &TestEnv) -> Result<NearToken, Box<dyn std::error::Error>> {
+        env.sandbox.fast_forward(1).await?;
+        let account = near_api::Account(env.user_account.clone())
+            .view()
+            .fetch_from(&env.network)
+            .await?;
+        Ok(account.data.amount)
+    }
+
+    fn build_contract() -> Vec<u8> {
+        let artifact = cargo_near_build::build_with_cli(cargo_near_build::BuildOpts {
+            manifest_path: Some("./Cargo.toml".into()),
+            ..Default::default()
+        })
+        .unwrap_or_else(|e| panic!("building contract: {e:?}"));
+        std::fs::read(artifact).unwrap()
     }
 
     // 12-block bootstrap list: genesis + 11 fake blocks branching from genesis with
@@ -45,49 +69,18 @@ mod test_basics {
         blocks
     }
 
-    /// Grant the `UnrestrictedSubmitBlocks` role to an account so it passes the
-    /// `#[trusted_relayer]` guard on `submit_blocks`. The contract itself is the
-    /// super admin (set during `init`), so it can grant any role.
-    async fn grant_relayer_role(
-        contract: &Contract,
-        account: &Account,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let outcome = contract
-            .call("acl_grant_role")
-            .args_json(json!({
-                "role": "UnrestrictedSubmitBlocks",
-                "account_id": account.id(),
-            }))
-            .transact()
-            .await?;
-        assert!(
-            outcome.is_success(),
-            "Failed to grant role: {:?}",
-            outcome.failures()
-        );
-        Ok(())
-    }
-
-    async fn init_contract() -> Result<(Contract, Account), Box<dyn std::error::Error>> {
+    async fn init_contract() -> Result<TestEnv, Box<dyn std::error::Error>> {
         init_contract_with_gc(20).await
-    }
-
-    async fn init_contract_with_gc(
-        gc_threshold: u64,
-    ) -> Result<(Contract, Account), Box<dyn std::error::Error>> {
-        let sandbox = near_workspaces::sandbox().await?;
-        init_contract_in(&sandbox, gc_threshold).await
     }
 
     /// Inits with the genesis block only and submits the fake blocks of
     /// `make_init_submit_blocks`; with `skip_pow_verification` there is no bootstrap.
-    async fn init_contract_in(
-        sandbox: &near_workspaces::Worker<near_workspaces::network::Sandbox>,
+    async fn init_contract_with_gc(
         gc_threshold: u64,
-    ) -> Result<(Contract, Account), Box<dyn std::error::Error>> {
-        let contract_wasm = near_workspaces::compile_project("./").await?;
+    ) -> Result<TestEnv, Box<dyn std::error::Error>> {
+        let contract_wasm = build_contract();
 
-        let contract = sandbox.dev_deploy(&contract_wasm).await?;
+        let env = TestEnv::deploy(contract_wasm).await?;
 
         let submit_blocks = make_init_submit_blocks();
         let args = InitArgs {
@@ -99,61 +92,56 @@ mod test_basics {
             genesis_block: submit_blocks[0].clone(),
         };
         // Call the init method on the contract
-        let outcome = contract
-            .call("init")
-            .args_json(json!({
-                "args": serde_json::to_value(args).unwrap(),
-            }))
-            .transact()
-            .await?;
-        assert!(outcome.is_success());
+        env.contract
+            .call_function(
+                "init",
+                json!({
+                    "args": serde_json::to_value(args).unwrap(),
+                }),
+            )
+            .transaction()
+            .with_signer(env.contract.account_id().clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
-        let user_account = sandbox.dev_create_account().await?;
-        grant_relayer_role(&contract, &user_account).await?;
+        env.grant_relayer_role().await?;
         submit_headers(
-            &contract,
-            &user_account,
+            &env,
+            &env.user_account,
             "submit_blocks",
             submit_blocks[1..].to_vec(),
         )
         .await?;
 
-        Ok((contract, user_account))
+        Ok(env)
     }
 
     async fn submit_headers(
-        contract: &Contract,
-        relayer: &Account,
+        env: &TestEnv,
+        relayer: &AccountId,
         method: &str,
         headers: Vec<Header>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let num_headers = u128::try_from(headers.len()).unwrap();
-        let outcome = relayer
-            .call(contract.id(), method)
-            .args_borsh(headers)
+        env.contract
+            .call_function_borsh(method, headers)
+            .transaction()
             .deposit(STORAGE_DEPOSIT_PER_BLOCK.saturating_mul(num_headers))
             .max_gas()
-            .transact()
-            .await?;
-        assert!(outcome.is_success(), "{:?}", outcome.failures());
+            .with_signer(relayer.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
         Ok(())
     }
 
     async fn init_contract_from_file(
         gc_threshold: u64,
-    ) -> Result<
-        (
-            near_workspaces::Worker<near_workspaces::network::Sandbox>,
-            Contract,
-            Account,
-            Vec<Vec<Header>>,
-        ),
-        Box<dyn std::error::Error>,
-    > {
-        let sandbox = near_workspaces::sandbox().await?;
-        let contract_wasm = near_workspaces::compile_project("./").await?;
+    ) -> Result<(TestEnv, Vec<Vec<Header>>), Box<dyn std::error::Error>> {
+        let contract_wasm = build_contract();
 
-        let contract = sandbox.dev_deploy(&contract_wasm).await?;
+        let env = TestEnv::deploy(contract_wasm).await?;
 
         let all_block_headers =
             read_blocks_from_json("./tests/data/blocks_headers_685440-687456_mainnet.json");
@@ -176,20 +164,23 @@ mod test_basics {
             genesis_block: init_blocks[0].clone(),
         };
         // Call the init method on the contract
-        let outcome = contract
-            .call("init")
-            .args_json(json!({
-                "args": serde_json::to_value(args).unwrap(),
-            }))
-            .transact()
-            .await?;
-        assert!(outcome.is_success());
+        env.contract
+            .call_function(
+                "init",
+                json!({
+                    "args": serde_json::to_value(args).unwrap(),
+                }),
+            )
+            .transaction()
+            .with_signer(env.contract.account_id().clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
-        let user_account = sandbox.dev_create_account().await?;
-        grant_relayer_role(&contract, &user_account).await?;
+        env.grant_relayer_role().await?;
         submit_headers(
-            &contract,
-            contract.as_account(),
+            &env,
+            env.contract.account_id(),
             "bootstrap_blocks",
             init_blocks[1..].to_vec(),
         )
@@ -197,7 +188,7 @@ mod test_basics {
 
         // Return blocks NOT yet submitted (batch[2][5..] onward).
         let remaining = remaining_after_init(&all_block_headers);
-        Ok((sandbox, contract, user_account, remaining))
+        Ok((env, remaining))
     }
 
     // Returns the blocks from the JSON that are not included in the 12-block bootstrap.
@@ -211,120 +202,102 @@ mod test_basics {
         result
     }
 
-    /// Fetches the wasm currently deployed on a mainnet account via plain RPC.
-    /// (`near_workspaces::mainnet()` is not used because its client fails to
-    /// parse responses from current mainnet nodes.)
-    async fn fetch_mainnet_wasm(account_id: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        use base64::Engine;
-
-        let response: serde_json::Value = reqwest::Client::new()
-            .post("https://rpc.mainnet.near.org")
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": "dontcare",
-                "method": "query",
-                "params": {
-                    "request_type": "view_code",
-                    "finality": "final",
-                    "account_id": account_id,
-                },
-            }))
-            .send()
-            .await?
-            .json()
-            .await?;
-
-        let code_base64 = response["result"]["code_base64"]
-            .as_str()
-            .unwrap_or_else(|| panic!("no code_base64 in response: {response}"));
-        Ok(base64::engine::general_purpose::STANDARD.decode(code_base64)?)
-    }
-
-    /// Initializes a sandbox contract from the wasm currently deployed on
-    /// mainnet (`btc-client.bridge.near`, V3 state layout), upgrades it to the
-    /// locally built wasm and verifies that `migrate` keeps the state intact.
+    /// Initializes a sandbox contract from the wasm of `btc-client.bridge.near`
+    /// (0.5.1, V3 state layout, code hash `D33CUc5cPxYyfNbv1yXyEcKhDsvwCusqAjADvGJ9tPUg`),
+    /// upgrades it to the locally built wasm and verifies that `migrate` keeps the
+    /// state intact. Replace the file when a new version is deployed to mainnet.
     #[tokio::test]
     async fn test_migration_from_mainnet_wasm() -> Result<(), Box<dyn std::error::Error>> {
-        let sandbox = near_workspaces::sandbox().await?;
-        let old_wasm = fetch_mainnet_wasm("btc-client.bridge.near").await?;
+        let old_wasm = std::fs::read("./tests/data/btc_client-0_5_1.wasm")?;
 
-        let contract = sandbox.dev_deploy(&old_wasm).await?;
+        let env = TestEnv::deploy(old_wasm).await?;
 
-        // The mainnet wasm still takes the pre-bootstrap `InitArgs` layout.
+        // The old wasm still takes the pre-bootstrap `InitArgs` layout.
         let submit_blocks = make_init_submit_blocks();
-        let outcome = contract
-            .call("init")
-            .args_json(json!({ "args": {
-                "genesis_block_hash": submit_blocks[0].block_hash(),
-                "genesis_block_height": 0,
-                "skip_pow_verification": true,
-                "gc_threshold": 20,
-                "network": btc_types::network::Network::Mainnet,
-                "submit_blocks": submit_blocks,
-            }}))
-            .transact()
-            .await?;
-        assert!(outcome.is_success(), "{:?}", outcome.failures());
-
-        let header_before_upgrade = contract
-            .view("get_last_block_header")
-            .args_json(json!({}))
+        env.contract
+            .call_function(
+                "init",
+                json!({ "args": {
+                    "genesis_block_hash": submit_blocks[0].block_hash(),
+                    "genesis_block_height": 0,
+                    "skip_pow_verification": true,
+                    "gc_threshold": 20,
+                    "network": btc_types::network::Network::Mainnet,
+                    "submit_blocks": submit_blocks,
+                }}),
+            )
+            .transaction()
+            .with_signer(env.contract.account_id().clone(), env.signer.clone())
+            .send_to(&env.network)
             .await?
-            .json::<ExtendedHeader>()?;
+            .assert_success();
+
+        let header_before_upgrade = env
+            .contract
+            .call_function("get_last_block_header", json!({}))
+            .read_only::<ExtendedHeader>()
+            .fetch_from(&env.network)
+            .await?
+            .data;
 
         // Upgrade to the current wasm and migrate from the V3 layout.
-        let new_wasm = near_workspaces::compile_project("./").await?;
-        contract
-            .as_account()
-            .deploy(&new_wasm)
+        let new_wasm = build_contract();
+        Contract::deploy(env.contract.account_id().clone())
+            .use_code(new_wasm)
+            .without_init_call()
+            .with_signer(env.signer.clone())
+            .send_to(&env.network)
             .await?
             .into_result()?;
 
-        let outcome = contract
-            .call("migrate")
-            .args_json(json!({}))
+        env.contract
+            .call_function("migrate", json!({}))
+            .transaction()
             .max_gas()
-            .transact()
-            .await?;
-        assert!(outcome.is_success(), "{:?}", outcome.failures());
+            .with_signer(env.contract.account_id().clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
         // State is intact after the migration and the contract is functional.
-        let last_header = contract
-            .view("get_last_block_header")
-            .args_json(json!({}))
+        let last_header = env
+            .contract
+            .call_function("get_last_block_header", json!({}))
+            .read_only::<ExtendedHeader>()
+            .fetch_from(&env.network)
             .await?
-            .json::<ExtendedHeader>()?;
+            .data;
         assert_eq!(last_header, header_before_upgrade);
 
-        let user_account = sandbox.dev_create_account().await?;
-        grant_relayer_role(&contract, &user_account).await?;
+        env.grant_relayer_role().await?;
         let (main_block, _, _) = make_reorg_test_blocks();
-        let outcome = user_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh(vec![main_block])
+        env.contract
+            .call_function_borsh("submit_blocks", vec![main_block])
+            .transaction()
             .max_gas()
             .deposit(STORAGE_DEPOSIT_PER_BLOCK)
-            .transact()
-            .await?;
-        assert!(outcome.is_success(), "{:?}", outcome.failures());
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
         Ok(())
     }
 
     #[tokio::test]
     async fn test_setting_genesis_block() -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, _user_account) = init_contract().await?;
+        let env = init_contract().await?;
 
         // genesis + 11 bootstrapped fake blocks; verify genesis is recorded at height 0
-        let outcome = contract
-            .view("get_block_hash_by_height")
-            .args_json(json!({"height": 0}))
-            .await?;
+        let block_hash = env
+            .contract
+            .call_function("get_block_hash_by_height", json!({"height": 0}))
+            .read_only::<Option<H256>>()
+            .fetch_from(&env.network)
+            .await?
+            .data;
 
-        assert_eq!(
-            outcome.json::<Option<H256>>()?,
-            Some(genesis_block_header().block_hash())
-        );
+        assert_eq!(block_hash, Some(genesis_block_header().block_hash()));
 
         Ok(())
     }
@@ -373,43 +346,49 @@ mod test_basics {
 
     #[tokio::test]
     async fn test_setting_chain_reorg() -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
+        let env = init_contract().await?;
         let (main_block, fork_1, fork_2) = make_reorg_test_blocks();
 
-        let storage_usage_init = contract.view_account().await.unwrap().storage_usage;
+        let storage_usage_init = view_contract(&env).await?.storage_usage;
 
         // main_block extends fake_0 (current tip) → goes to mainchain at height 2
-        let outcome = user_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh([main_block].to_vec())
+        env.contract
+            .call_function_borsh("submit_blocks", [main_block].to_vec())
+            .transaction()
+            .gas(NearGas::from_tgas(10))
             .deposit(STORAGE_DEPOSIT_PER_BLOCK)
-            .transact()
-            .await?;
-        assert!(outcome.is_success());
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
-        let storage_usage_one_block = contract.view_account().await.unwrap().storage_usage;
+        let storage_usage_one_block = view_contract(&env).await?.storage_usage;
 
         // fork_1 also extends fake_0 but as a fork (same chainwork → not promoted)
-        let outcome = user_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh([fork_1].to_vec())
+        env.contract
+            .call_function_borsh("submit_blocks", [fork_1].to_vec())
+            .transaction()
+            .gas(NearGas::from_tgas(10))
             .deposit(STORAGE_DEPOSIT_PER_BLOCK)
-            .transact()
-            .await?;
-        assert!(outcome.is_success());
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
-        let storage_usage_fork = contract.view_account().await.unwrap().storage_usage;
+        let storage_usage_fork = view_contract(&env).await?.storage_usage;
 
         // fork_2 extends fork_1 (higher chainwork → reorg, becomes new tip)
-        let outcome = user_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh([fork_2.clone()].to_vec())
+        env.contract
+            .call_function_borsh("submit_blocks", [fork_2.clone()].to_vec())
+            .transaction()
+            .gas(NearGas::from_tgas(10))
             .deposit(STORAGE_DEPOSIT_PER_BLOCK)
-            .transact()
-            .await?;
-        assert!(outcome.is_success());
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
-        let storage_usage_after = contract.view_account().await.unwrap().storage_usage;
+        let storage_usage_after = view_contract(&env).await?.storage_usage;
         // Reorg removes main_block from storage (replaced by fork_1 at height 2).
         // delta_reorg = mainchain map overhead only (pool nets to zero: +fork_2, −main_block).
         // delta_one  = pool entry + mainchain map overhead.
@@ -422,15 +401,15 @@ mod test_basics {
                 - (storage_usage_fork - storage_usage_one_block)
         );
 
-        let outcome = contract
-            .view("get_last_block_header")
-            .args_json(json!({}))
-            .await?;
+        let last_header = env
+            .contract
+            .call_function("get_last_block_header", json!({}))
+            .read_only::<ExtendedHeader>()
+            .fetch_from(&env.network)
+            .await?
+            .data;
 
-        assert_eq!(
-            outcome.json::<ExtendedHeader>()?.block_header,
-            fork_2.into_light()
-        );
+        assert_eq!(last_header.block_header, fork_2.into_light());
 
         Ok(())
     }
@@ -438,19 +417,24 @@ mod test_basics {
     #[tokio::test]
     async fn test_view_call_verify_transaction_inclusion() -> Result<(), Box<dyn std::error::Error>>
     {
-        let (contract, user_account) = init_contract().await?;
+        let env = init_contract().await?;
 
-        let result: bool = user_account
-            .view(contract.id(), "verify_transaction_inclusion")
-            .args_borsh(ProofArgs {
-                tx_id: merkle_tools::H256::default(),
-                tx_block_blockhash: genesis_block_header().block_hash(),
-                tx_index: 0,
-                merkle_proof: vec![merkle_tools::H256::default()],
-                confirmations: 0,
-            })
+        let result: bool = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion",
+                ProofArgs {
+                    tx_id: merkle_tools::H256::default(),
+                    tx_block_blockhash: genesis_block_header().block_hash(),
+                    tx_index: 0,
+                    merkle_proof: vec![merkle_tools::H256::default()],
+                    confirmations: 0,
+                },
+            )
+            .read_only()
+            .fetch_from(&env.network)
             .await?
-            .json()?;
+            .data;
 
         assert!(!result);
 
@@ -465,19 +449,18 @@ mod test_basics {
 
     #[tokio::test]
     async fn test_submit_blocks_for_period() -> Result<(), Box<dyn std::error::Error>> {
-        let (_sandbox, contract, user_account, block_headers) =
-            init_contract_from_file(2017).await?;
+        let (env, block_headers) = init_contract_from_file(2017).await?;
 
         for block_headers_batch in &block_headers[..] {
-            let outcome = user_account
-                .call(contract.id(), "submit_blocks")
-                .args_borsh(block_headers_batch.clone())
+            env.contract
+                .call_function_borsh("submit_blocks", block_headers_batch.clone())
+                .transaction()
                 .deposit(STORAGE_DEPOSIT_PER_BLOCK)
                 .max_gas()
-                .transact()
-                .await?;
-
-            assert!(outcome.is_success());
+                .with_signer(env.user_account.clone(), env.signer.clone())
+                .send_to(&env.network)
+                .await?
+                .assert_success();
         }
 
         Ok(())
@@ -485,46 +468,60 @@ mod test_basics {
 
     #[tokio::test]
     async fn test_get_last_n_blocks() -> Result<(), Box<dyn std::error::Error>> {
-        let (_sandbox, contract, user_account, block_headers) =
-            init_contract_from_file(2017).await?;
+        let (env, block_headers) = init_contract_from_file(2017).await?;
 
         // Submit remaining[0] (85 blocks). Together with the 12 in init = 97 total.
-        let outcome = user_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh(block_headers[0].clone())
+        env.contract
+            .call_function_borsh("submit_blocks", block_headers[0].clone())
+            .transaction()
             .deposit(STORAGE_DEPOSIT_PER_BLOCK)
             .max_gas()
-            .transact()
-            .await?;
-        assert!(outcome.is_success());
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
-        let outcome = contract
-            .view("get_last_n_blocks_hashes")
-            .args_json(json!({"skip": 0, "limit": 0}))
-            .await?;
+        let last_blocks = env
+            .contract
+            .call_function("get_last_n_blocks_hashes", json!({"skip": 0, "limit": 0}))
+            .read_only::<Vec<H256>>()
+            .fetch_from(&env.network)
+            .await?
+            .data;
 
-        assert_eq!(outcome.json::<Vec<H256>>()?, vec![]);
+        assert_eq!(last_blocks, vec![]);
 
-        let outcome = contract
-            .view("get_last_n_blocks_hashes")
-            .args_json(json!({"skip": 0, "limit": 200}))
-            .await?;
+        let last_blocks = env
+            .contract
+            .call_function("get_last_n_blocks_hashes", json!({"skip": 0, "limit": 200}))
+            .read_only::<Vec<H256>>()
+            .fetch_from(&env.network)
+            .await?
+            .data;
 
-        assert_eq!(outcome.json::<Vec<H256>>()?.len(), 97);
+        assert_eq!(last_blocks.len(), 97);
 
-        let outcome = contract
-            .view("get_last_n_blocks_hashes")
-            .args_json(json!({"skip": 200, "limit": 200}))
-            .await?;
+        let last_blocks = env
+            .contract
+            .call_function(
+                "get_last_n_blocks_hashes",
+                json!({"skip": 200, "limit": 200}),
+            )
+            .read_only::<Vec<H256>>()
+            .fetch_from(&env.network)
+            .await?
+            .data;
 
-        assert_eq!(outcome.json::<Vec<H256>>()?, vec![]);
+        assert_eq!(last_blocks, vec![]);
 
-        let outcome = contract
-            .view("get_last_n_blocks_hashes")
-            .args_json(json!({"skip": 10, "limit": 10}))
-            .await?;
+        let last_blocks = env
+            .contract
+            .call_function("get_last_n_blocks_hashes", json!({"skip": 10, "limit": 10}))
+            .read_only::<Vec<H256>>()
+            .fetch_from(&env.network)
+            .await?
+            .data;
 
-        let last_blocks = outcome.json::<Vec<H256>>()?;
         assert_eq!(
             last_blocks[0].to_string(),
             "0000000000000000000aab4a401ac27b945057be99db4ccc9631da4bb0b9d746"
@@ -540,34 +537,40 @@ mod test_basics {
 
     #[tokio::test]
     async fn test_gc() -> Result<(), Box<dyn std::error::Error>> {
-        let (_sandbox, contract, user_account, block_headers) = init_contract_from_file(10).await?;
+        let (env, block_headers) = init_contract_from_file(10).await?;
 
         // 12 blocks already loaded in init; submit remaining[0] (85 blocks) = 97 total.
-        let outcome = user_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh(block_headers[0].clone())
+        env.contract
+            .call_function_borsh("submit_blocks", block_headers[0].clone())
+            .transaction()
             .deposit(STORAGE_DEPOSIT_PER_BLOCK)
             .max_gas()
-            .transact()
-            .await?;
-        assert!(outcome.is_success());
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
         assert_eq!(12 + block_headers[0].len(), 97);
 
-        let outcome = contract
-            .view("get_mainchain_size")
-            .args_json(json!({}))
-            .await?;
+        let mainchain_size = env
+            .contract
+            .call_function("get_mainchain_size", json!({}))
+            .read_only::<u64>()
+            .fetch_from(&env.network)
+            .await?
+            .data;
 
         // After submitting 85 blocks in one call, GC removes 85 (= batch_size), leaving 12.
         // The explicit run_mainchain_gc(100) below will then bring it down to 10.
-        assert_eq!(outcome.json::<u64>().unwrap(), 12);
+        assert_eq!(mainchain_size, 12);
 
-        let outcome = contract
-            .view("get_last_n_blocks_hashes")
-            .args_json(json!({"skip": 0, "limit": 100}))
-            .await?;
+        let mainchain_blocks = env
+            .contract
+            .call_function("get_last_n_blocks_hashes", json!({"skip": 0, "limit": 100}))
+            .read_only::<Vec<H256>>()
+            .fetch_from(&env.network)
+            .await?
+            .data;
 
-        let mainchain_blocks = outcome.json::<Vec<H256>>().unwrap();
         assert_eq!(mainchain_blocks.len(), 12);
         for i in 0..mainchain_blocks.len() {
             assert_eq!(
@@ -576,20 +579,24 @@ mod test_basics {
             );
         }
 
-        let outcome = user_account
-            .call(contract.id(), "run_mainchain_gc")
-            .args_json(json!({"batch_size": 100}))
+        env.contract
+            .call_function("run_mainchain_gc", json!({"batch_size": 100}))
+            .transaction()
             .max_gas()
-            .transact()
-            .await?;
-        assert!(outcome.is_success());
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
-        let outcome = contract
-            .view("get_mainchain_size")
-            .args_json(json!({}))
-            .await?;
+        let mainchain_size = env
+            .contract
+            .call_function("get_mainchain_size", json!({}))
+            .read_only::<u64>()
+            .fetch_from(&env.network)
+            .await?
+            .data;
 
-        assert_eq!(outcome.json::<u64>().unwrap(), 10);
+        assert_eq!(mainchain_size, 10);
         Ok(())
     }
 
@@ -598,52 +605,56 @@ mod test_basics {
         // gc_threshold=200: init (12 blocks) is well below threshold, so the first few
         // batches require deposit. After 3 batches with deposit (~12+85+85+85=267 total),
         // GC kicks in and subsequent batches can be submitted for free.
-        let (sandbox, contract, user_account, block_headers) = init_contract_from_file(200).await?;
+        let (env, block_headers) = init_contract_from_file(200).await?;
 
-        let outcome = user_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh(block_headers[0].clone())
+        let outcome = env
+            .contract
+            .call_function_borsh("submit_blocks", block_headers[0].clone())
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
             .await?;
 
-        assert!(format!("{:?}", outcome.failures()[0].clone().into_result())
+        assert!(outcome
+            .assert_failure()
+            .to_string()
             .contains("Required deposit"));
 
         for block_headers_batch in block_headers.iter().take(3) {
-            let outcome = user_account
-                .call(contract.id(), "submit_blocks")
-                .args_borsh(block_headers_batch.clone())
+            env.contract
+                .call_function_borsh("submit_blocks", block_headers_batch.clone())
+                .transaction()
                 .deposit(STORAGE_DEPOSIT_PER_BLOCK)
                 .max_gas()
-                .transact()
-                .await?;
-
-            assert!(outcome.is_success());
+                .with_signer(env.user_account.clone(), env.signer.clone())
+                .send_to(&env.network)
+                .await?
+                .assert_success();
         }
 
-        let amount_init = stable_balance(&sandbox, &user_account).await?;
-        let outcome = user_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh(block_headers[3].clone())
+        let amount_init = stable_balance(&env).await?;
+        env.contract
+            .call_function_borsh("submit_blocks", block_headers[3].clone())
+            .transaction()
             .max_gas()
-            .transact()
-            .await?;
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
-        assert!(outcome.is_success());
-
-        let amount_before = stable_balance(&sandbox, &user_account).await?;
-        let outcome = user_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh(block_headers[4].clone())
+        let amount_before = stable_balance(&env).await?;
+        env.contract
+            .call_function_borsh("submit_blocks", block_headers[4].clone())
+            .transaction()
             .deposit(STORAGE_DEPOSIT_PER_BLOCK)
             .max_gas()
-            .transact()
-            .await?;
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
-        assert!(outcome.is_success());
-
-        let amount_after = stable_balance(&sandbox, &user_account).await?;
+        let amount_after = stable_balance(&env).await?;
         let cost_with_deposit = amount_before
             .as_yoctonear()
             .saturating_sub(amount_after.as_yoctonear());
@@ -661,8 +672,7 @@ mod test_basics {
     #[tokio::test]
     async fn test_submit_blocks_for_period_incorrect_target(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (_sandbox, contract, user_account, mut block_headers) =
-            init_contract_from_file(2017).await?;
+        let (env, mut block_headers) = init_contract_from_file(2017).await?;
 
         for i in 0..block_headers.len() {
             for j in 0..block_headers[i].len() {
@@ -671,19 +681,23 @@ mod test_basics {
         }
 
         for i in 0..block_headers.len() {
-            let outcome = user_account
-                .call(contract.id(), "submit_blocks")
-                .args_borsh(block_headers[i].clone())
+            let outcome = env
+                .contract
+                .call_function_borsh("submit_blocks", block_headers[i].clone())
+                .transaction()
                 .deposit(STORAGE_DEPOSIT_PER_BLOCK)
                 .max_gas()
-                .transact()
+                .with_signer(env.user_account.clone(), env.signer.clone())
+                .send_to(&env.network)
                 .await?;
 
             if i == block_headers.len() - 1 {
-                assert!(format!("{:?}", outcome.failures()[0].clone().into_result())
+                assert!(outcome
+                    .assert_failure()
+                    .to_string()
                     .contains("bad-diffbits: incorrect proof of work"));
             } else {
-                assert!(outcome.is_success());
+                outcome.assert_success();
             }
         }
 
@@ -693,21 +707,19 @@ mod test_basics {
     #[tokio::test]
     async fn test_getting_an_error_if_submitting_unattached_block(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
+        let env = init_contract().await?;
 
-        let outcome = user_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh([fork_block_header_example_2()].to_vec())
+        let failure_message = env
+            .contract
+            .call_function_borsh("submit_blocks", [fork_block_header_example_2()].to_vec())
+            .transaction()
+            .gas(NearGas::from_tgas(10))
             .deposit(STORAGE_DEPOSIT_PER_BLOCK)
-            .transact()
-            .await?;
-
-        assert!(
-            !outcome.is_success(),
-            "Expected transaction to fail, but it succeeded"
-        );
-
-        let failure_message = format!("{:?}", outcome.failures());
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_failure()
+            .to_string();
 
         assert!(
             failure_message.contains("PrevBlockNotFound"),
@@ -722,11 +734,10 @@ mod test_basics {
     #[tokio::test]
     async fn test_unauthorized_account_cannot_submit_blocks(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let sandbox = near_workspaces::sandbox().await?;
-        let (contract, _relayer) = init_contract_in(&sandbox, 20).await?;
+        let env = init_contract().await?;
 
-        // Create an account but do NOT grant any role.
-        let unauthorized_account = sandbox.dev_create_account().await?;
+        // The default sandbox account has no role.
+        let unauthorized_account: AccountId = DEFAULT_GENESIS_ACCOUNT.as_str().parse()?;
 
         let init_blocks = make_init_submit_blocks();
         let fake_0_hash = init_blocks[1].block_hash().to_string();
@@ -740,19 +751,17 @@ mod test_basics {
         }))
         .unwrap();
 
-        let outcome = unauthorized_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh([block].to_vec())
+        let failure_message = env
+            .contract
+            .call_function_borsh("submit_blocks", [block].to_vec())
+            .transaction()
+            .gas(NearGas::from_tgas(10))
             .deposit(STORAGE_DEPOSIT_PER_BLOCK)
-            .transact()
-            .await?;
-
-        assert!(
-            !outcome.is_success(),
-            "Expected submit_blocks to fail for an account without roles, but it succeeded"
-        );
-
-        let failure_message = format!("{:?}", outcome.failures());
+            .with_signer(unauthorized_account.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_failure()
+            .to_string();
         assert!(
             failure_message.contains("Relayer is not active"),
             "Expected failure message to contain 'Relayer is not active', but got: {failure_message}",
@@ -796,29 +805,20 @@ mod test_basics {
     ///   merkle_root = double_sha256(coinbase_hash || tx_hash)
     ///   coinbase at index 0, tx at index 1
     async fn submit_two_tx_block(
-        contract: &Contract,
-        user_account: &Account,
+        env: &TestEnv,
     ) -> Result<(Header, H256, H256), Box<dyn std::error::Error>> {
         // Builds directly on genesis -> tx block lands at height 1.
         let genesis: H256 = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
             .parse()
             .unwrap();
-        submit_two_tx_block_on(
-            contract,
-            user_account,
-            genesis,
-            1_231_006_506,
-            2_083_236_893,
-        )
-        .await
+        submit_two_tx_block_on(env, genesis, 1_231_006_506, 2_083_236_893).await
     }
 
     /// Same 2-tx merkle tree as `submit_two_tx_block`, but built on top of an
     /// arbitrary parent block hash (so the tx block can sit at any height).
     /// Returns (block_header, coinbase_hash, tx_hash).
     async fn submit_two_tx_block_on(
-        contract: &Contract,
-        user_account: &Account,
+        env: &TestEnv,
         prev_block_hash: H256,
         time: u32,
         nonce: u32,
@@ -845,13 +845,15 @@ mod test_basics {
             nonce,
         };
 
-        let outcome = user_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh([block.clone()].to_vec())
+        env.contract
+            .call_function_borsh("submit_blocks", [block.clone()].to_vec())
+            .transaction()
+            .gas(NearGas::from_tgas(10))
             .deposit(STORAGE_DEPOSIT_PER_BLOCK)
-            .transact()
-            .await?;
-        assert!(outcome.is_success());
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
         Ok((block, coinbase_hash, tx_hash))
     }
@@ -860,8 +862,7 @@ mod test_basics {
     /// mainchain tip. `init_contract` sets `skip_pow_verification = true`, so any
     /// prev-linked header extends the chain. Returns the new tip header.
     async fn extend_chain(
-        contract: &Contract,
-        user_account: &Account,
+        env: &TestEnv,
         parent: &Header,
         count: u32,
     ) -> Result<Header, Box<dyn std::error::Error>> {
@@ -875,13 +876,15 @@ mod test_basics {
                 bits: 486_604_799,
                 nonce: 1_000 + i,
             };
-            let outcome = user_account
-                .call(contract.id(), "submit_blocks")
-                .args_borsh([next.clone()].to_vec())
+            env.contract
+                .call_function_borsh("submit_blocks", [next.clone()].to_vec())
+                .transaction()
+                .gas(NearGas::from_tgas(10))
                 .deposit(STORAGE_DEPOSIT_PER_BLOCK)
-                .transact()
-                .await?;
-            assert!(outcome.is_success());
+                .with_signer(env.user_account.clone(), env.signer.clone())
+                .send_to(&env.network)
+                .await?
+                .assert_success();
             prev = next;
         }
         Ok(prev)
@@ -890,24 +893,29 @@ mod test_basics {
     #[tokio::test]
     async fn test_verify_transaction_inclusion_v2_valid() -> Result<(), Box<dyn std::error::Error>>
     {
-        let (contract, user_account) = init_contract().await?;
-        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&contract, &user_account).await?;
+        let env = init_contract().await?;
+        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&env).await?;
 
         // Verify tx at index 1; coinbase proof for coinbase at index 0.
         // Both proofs have depth 1: sibling is the other tx.
-        let result: bool = user_account
-            .view(contract.id(), "verify_transaction_inclusion_v2")
-            .args_borsh(ProofArgsV2 {
-                tx_id: tx_hash.clone(),
-                tx_block_blockhash: block.block_hash(),
-                tx_index: 1,
-                merkle_proof: vec![coinbase_hash.clone()],
-                coinbase_tx_id: coinbase_hash,
-                coinbase_merkle_proof: vec![tx_hash],
-                confirmations: 0,
-            })
+        let result: bool = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion_v2",
+                ProofArgsV2 {
+                    tx_id: tx_hash.clone(),
+                    tx_block_blockhash: block.block_hash(),
+                    tx_index: 1,
+                    merkle_proof: vec![coinbase_hash.clone()],
+                    coinbase_tx_id: coinbase_hash,
+                    coinbase_merkle_proof: vec![tx_hash],
+                    confirmations: 0,
+                },
+            )
+            .read_only()
+            .fetch_from(&env.network)
             .await?
-            .json()?;
+            .data;
 
         assert!(result, "Valid transaction inclusion should return true");
 
@@ -917,27 +925,32 @@ mod test_basics {
     #[tokio::test]
     async fn test_verify_transaction_inclusion_v2_invalid_coinbase_proof(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
-        let (block, _coinbase_hash, tx_hash) =
-            submit_two_tx_block(&contract, &user_account).await?;
+        let env = init_contract().await?;
+        let (block, _coinbase_hash, tx_hash) = submit_two_tx_block(&env).await?;
 
         // Wrong coinbase_tx_id -> coinbase proof won't match merkle root
-        let result = user_account
-            .view(contract.id(), "verify_transaction_inclusion_v2")
-            .args_borsh(ProofArgsV2 {
-                tx_id: tx_hash.clone(),
-                tx_block_blockhash: block.block_hash(),
-                tx_index: 1,
-                merkle_proof: vec![H256::default()],
-                coinbase_tx_id: H256::default(),
-                coinbase_merkle_proof: vec![tx_hash],
-                confirmations: 0,
-            })
-            .await;
-
+        let err = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion_v2",
+                ProofArgsV2 {
+                    tx_id: tx_hash.clone(),
+                    tx_block_blockhash: block.block_hash(),
+                    tx_index: 1,
+                    merkle_proof: vec![H256::default()],
+                    coinbase_tx_id: H256::default(),
+                    coinbase_merkle_proof: vec![tx_hash],
+                    confirmations: 0,
+                },
+            )
+            .read_only_raw()
+            .fetch_from(&env.network)
+            .await
+            .expect_err("Should fail when coinbase merkle proof is incorrect")
+            .to_string();
         assert!(
-            result.is_err(),
-            "Should fail when coinbase merkle proof is incorrect"
+            err.contains("Incorrect coinbase merkle proof"),
+            "unexpected error: {err}"
         );
 
         Ok(())
@@ -946,26 +959,34 @@ mod test_basics {
     #[tokio::test]
     async fn test_verify_transaction_inclusion_v2_mismatched_proof_lengths(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
-        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&contract, &user_account).await?;
+        let env = init_contract().await?;
+        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&env).await?;
 
         // merkle_proof has 1 element, coinbase_merkle_proof has 0 — lengths don't match
-        let result = user_account
-            .view(contract.id(), "verify_transaction_inclusion_v2")
-            .args_borsh(ProofArgsV2 {
-                tx_id: tx_hash,
-                tx_block_blockhash: block.block_hash(),
-                tx_index: 1,
-                merkle_proof: vec![coinbase_hash.clone()],
-                coinbase_tx_id: coinbase_hash,
-                coinbase_merkle_proof: vec![],
-                confirmations: 0,
-            })
-            .await;
-
+        let err = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion_v2",
+                ProofArgsV2 {
+                    tx_id: tx_hash,
+                    tx_block_blockhash: block.block_hash(),
+                    tx_index: 1,
+                    merkle_proof: vec![coinbase_hash.clone()],
+                    coinbase_tx_id: coinbase_hash,
+                    coinbase_merkle_proof: vec![],
+                    confirmations: 0,
+                },
+            )
+            .read_only_raw()
+            .fetch_from(&env.network)
+            .await
+            .expect_err(
+                "Should fail when merkle proof and coinbase merkle proof have different lengths",
+            )
+            .to_string();
         assert!(
-            result.is_err(),
-            "Should fail when merkle proof and coinbase merkle proof have different lengths"
+            err.contains("should have the same length"),
+            "unexpected error: {err}"
         );
 
         Ok(())
@@ -974,23 +995,28 @@ mod test_basics {
     #[tokio::test]
     async fn test_verify_transaction_inclusion_v2_valid_coinbase_invalid_tx_proof(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
-        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&contract, &user_account).await?;
+        let env = init_contract().await?;
+        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&env).await?;
 
         // Coinbase proof is valid, but tx proof uses wrong tx_id -> returns false
-        let result: bool = user_account
-            .view(contract.id(), "verify_transaction_inclusion_v2")
-            .args_borsh(ProofArgsV2 {
-                tx_id: H256::default(),
-                tx_block_blockhash: block.block_hash(),
-                tx_index: 1,
-                merkle_proof: vec![coinbase_hash.clone()],
-                coinbase_tx_id: coinbase_hash,
-                coinbase_merkle_proof: vec![tx_hash],
-                confirmations: 0,
-            })
+        let result: bool = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion_v2",
+                ProofArgsV2 {
+                    tx_id: H256::default(),
+                    tx_block_blockhash: block.block_hash(),
+                    tx_index: 1,
+                    merkle_proof: vec![coinbase_hash.clone()],
+                    coinbase_tx_id: coinbase_hash,
+                    coinbase_merkle_proof: vec![tx_hash],
+                    confirmations: 0,
+                },
+            )
+            .read_only()
+            .fetch_from(&env.network)
             .await?
-            .json()?;
+            .data;
 
         assert!(
             !result,
@@ -1003,24 +1029,30 @@ mod test_basics {
     #[tokio::test]
     async fn test_verify_transaction_inclusion_v2_block_not_found(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
+        let env = init_contract().await?;
 
-        let result = user_account
-            .view(contract.id(), "verify_transaction_inclusion_v2")
-            .args_borsh(ProofArgsV2 {
-                tx_id: H256::default(),
-                tx_block_blockhash: H256::default(),
-                tx_index: 0,
-                merkle_proof: vec![H256::default()],
-                coinbase_tx_id: H256::default(),
-                coinbase_merkle_proof: vec![H256::default()],
-                confirmations: 0,
-            })
-            .await;
-
+        let err = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion_v2",
+                ProofArgsV2 {
+                    tx_id: H256::default(),
+                    tx_block_blockhash: H256::default(),
+                    tx_index: 0,
+                    merkle_proof: vec![H256::default()],
+                    coinbase_tx_id: H256::default(),
+                    coinbase_merkle_proof: vec![H256::default()],
+                    confirmations: 0,
+                },
+            )
+            .read_only_raw()
+            .fetch_from(&env.network)
+            .await
+            .expect_err("Should fail when block is not found in headers pool")
+            .to_string();
         assert!(
-            result.is_err(),
-            "Should fail when block is not found in headers pool"
+            err.contains("block does not belong to the current main chain"),
+            "unexpected error: {err}"
         );
 
         Ok(())
@@ -1032,22 +1064,27 @@ mod test_basics {
     #[tokio::test]
     async fn test_verify_transaction_inclusion_v2_coinbase_self(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
-        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&contract, &user_account).await?;
+        let env = init_contract().await?;
+        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&env).await?;
 
-        let result: bool = user_account
-            .view(contract.id(), "verify_transaction_inclusion_v2")
-            .args_borsh(ProofArgsV2 {
-                tx_id: coinbase_hash.clone(),
-                tx_block_blockhash: block.block_hash(),
-                tx_index: 0,
-                merkle_proof: vec![tx_hash.clone()],
-                coinbase_tx_id: coinbase_hash,
-                coinbase_merkle_proof: vec![tx_hash],
-                confirmations: 0,
-            })
+        let result: bool = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion_v2",
+                ProofArgsV2 {
+                    tx_id: coinbase_hash.clone(),
+                    tx_block_blockhash: block.block_hash(),
+                    tx_index: 0,
+                    merkle_proof: vec![tx_hash.clone()],
+                    coinbase_tx_id: coinbase_hash,
+                    coinbase_merkle_proof: vec![tx_hash],
+                    confirmations: 0,
+                },
+            )
+            .read_only()
+            .fetch_from(&env.network)
             .await?
-            .json()?;
+            .data;
 
         assert!(
             result,
@@ -1064,25 +1101,31 @@ mod test_basics {
     #[tokio::test]
     async fn test_verify_transaction_inclusion_v2_insufficient_confirmations(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
-        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&contract, &user_account).await?;
+        let env = init_contract().await?;
+        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&env).await?;
 
-        let result = user_account
-            .view(contract.id(), "verify_transaction_inclusion_v2")
-            .args_borsh(ProofArgsV2 {
-                tx_id: tx_hash.clone(),
-                tx_block_blockhash: block.block_hash(),
-                tx_index: 1,
-                merkle_proof: vec![coinbase_hash.clone()],
-                coinbase_tx_id: coinbase_hash,
-                coinbase_merkle_proof: vec![tx_hash],
-                confirmations: 2,
-            })
-            .await;
-
+        let err = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion_v2",
+                ProofArgsV2 {
+                    tx_id: tx_hash.clone(),
+                    tx_block_blockhash: block.block_hash(),
+                    tx_index: 1,
+                    merkle_proof: vec![coinbase_hash.clone()],
+                    coinbase_tx_id: coinbase_hash,
+                    coinbase_merkle_proof: vec![tx_hash],
+                    confirmations: 2,
+                },
+            )
+            .read_only_raw()
+            .fetch_from(&env.network)
+            .await
+            .expect_err("Should fail when fewer confirmations are available than requested")
+            .to_string();
         assert!(
-            result.is_err(),
-            "Should fail when fewer confirmations are available than requested"
+            err.contains("Not enough blocks confirmed"),
+            "unexpected error: {err}"
         );
 
         Ok(())
@@ -1102,21 +1145,26 @@ mod test_basics {
     #[tokio::test]
     async fn test_verify_transaction_inclusion_with_heights_valid(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
-        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&contract, &user_account).await?;
+        let env = init_contract().await?;
+        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&env).await?;
 
-        let result: Option<TxInclusionInfo> = user_account
-            .view(contract.id(), "verify_transaction_inclusion_with_heights")
-            .args_borsh(TxInclusionProof {
-                tx_id: tx_hash.clone(),
-                tx_block_blockhash: block.block_hash(),
-                tx_index: 1,
-                merkle_proof: vec![coinbase_hash.clone()],
-                coinbase_tx_id: coinbase_hash,
-                coinbase_merkle_proof: vec![tx_hash],
-            })
+        let result: Option<TxInclusionInfo> = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion_with_heights",
+                TxInclusionProof {
+                    tx_id: tx_hash.clone(),
+                    tx_block_blockhash: block.block_hash(),
+                    tx_index: 1,
+                    merkle_proof: vec![coinbase_hash.clone()],
+                    coinbase_tx_id: coinbase_hash,
+                    coinbase_merkle_proof: vec![tx_hash],
+                },
+            )
+            .read_only()
+            .fetch_from(&env.network)
             .await?
-            .json()?;
+            .data;
 
         let info = result.expect("Valid inclusion proof should return Some(TxInclusionInfo)");
         assert_eq!(info.tx_block_height, 1, "tx block is at height 1");
@@ -1133,21 +1181,26 @@ mod test_basics {
     #[tokio::test]
     async fn test_verify_transaction_inclusion_with_heights_invalid_tx_proof(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
-        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&contract, &user_account).await?;
+        let env = init_contract().await?;
+        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&env).await?;
 
-        let result: Option<TxInclusionInfo> = user_account
-            .view(contract.id(), "verify_transaction_inclusion_with_heights")
-            .args_borsh(TxInclusionProof {
-                tx_id: H256::default(),
-                tx_block_blockhash: block.block_hash(),
-                tx_index: 1,
-                merkle_proof: vec![coinbase_hash.clone()],
-                coinbase_tx_id: coinbase_hash,
-                coinbase_merkle_proof: vec![tx_hash],
-            })
+        let result: Option<TxInclusionInfo> = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion_with_heights",
+                TxInclusionProof {
+                    tx_id: H256::default(),
+                    tx_block_blockhash: block.block_hash(),
+                    tx_index: 1,
+                    merkle_proof: vec![coinbase_hash.clone()],
+                    coinbase_tx_id: coinbase_hash,
+                    coinbase_merkle_proof: vec![tx_hash],
+                },
+            )
+            .read_only()
+            .fetch_from(&env.network)
             .await?
-            .json()?;
+            .data;
 
         assert!(
             result.is_none(),
@@ -1161,25 +1214,30 @@ mod test_basics {
     #[tokio::test]
     async fn test_verify_transaction_inclusion_with_heights_invalid_coinbase_proof(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
-        let (block, _coinbase_hash, tx_hash) =
-            submit_two_tx_block(&contract, &user_account).await?;
+        let env = init_contract().await?;
+        let (block, _coinbase_hash, tx_hash) = submit_two_tx_block(&env).await?;
 
-        let result = user_account
-            .view(contract.id(), "verify_transaction_inclusion_with_heights")
-            .args_borsh(TxInclusionProof {
-                tx_id: tx_hash.clone(),
-                tx_block_blockhash: block.block_hash(),
-                tx_index: 1,
-                merkle_proof: vec![H256::default()],
-                coinbase_tx_id: H256::default(),
-                coinbase_merkle_proof: vec![tx_hash],
-            })
-            .await;
-
+        let err = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion_with_heights",
+                TxInclusionProof {
+                    tx_id: tx_hash.clone(),
+                    tx_block_blockhash: block.block_hash(),
+                    tx_index: 1,
+                    merkle_proof: vec![H256::default()],
+                    coinbase_tx_id: H256::default(),
+                    coinbase_merkle_proof: vec![tx_hash],
+                },
+            )
+            .read_only_raw()
+            .fetch_from(&env.network)
+            .await
+            .expect_err("Should fail when the coinbase merkle proof is incorrect")
+            .to_string();
         assert!(
-            result.is_err(),
-            "Should fail when the coinbase merkle proof is incorrect"
+            err.contains("Incorrect coinbase merkle proof"),
+            "unexpected error: {err}"
         );
 
         Ok(())
@@ -1190,26 +1248,34 @@ mod test_basics {
     #[tokio::test]
     async fn test_verify_transaction_inclusion_with_heights_mismatched_proof_lengths(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
-        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&contract, &user_account).await?;
+        let env = init_contract().await?;
+        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&env).await?;
 
         // coinbase_merkle_proof len 2 != merkle_proof len 1; coinbase_tx_id non-zero
         // so the skip branch is not taken and the length check fires.
-        let result = user_account
-            .view(contract.id(), "verify_transaction_inclusion_with_heights")
-            .args_borsh(TxInclusionProof {
-                tx_id: tx_hash.clone(),
-                tx_block_blockhash: block.block_hash(),
-                tx_index: 1,
-                merkle_proof: vec![coinbase_hash.clone()],
-                coinbase_tx_id: coinbase_hash,
-                coinbase_merkle_proof: vec![tx_hash.clone(), tx_hash],
-            })
-            .await;
-
+        let err = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion_with_heights",
+                TxInclusionProof {
+                    tx_id: tx_hash.clone(),
+                    tx_block_blockhash: block.block_hash(),
+                    tx_index: 1,
+                    merkle_proof: vec![coinbase_hash.clone()],
+                    coinbase_tx_id: coinbase_hash,
+                    coinbase_merkle_proof: vec![tx_hash.clone(), tx_hash],
+                },
+            )
+            .read_only_raw()
+            .fetch_from(&env.network)
+            .await
+            .expect_err(
+                "Should fail when merkle proof and coinbase merkle proof have different lengths",
+            )
+            .to_string();
         assert!(
-            result.is_err(),
-            "Should fail when merkle proof and coinbase merkle proof have different lengths"
+            err.contains("should have the same length"),
+            "unexpected error: {err}"
         );
 
         Ok(())
@@ -1221,24 +1287,30 @@ mod test_basics {
     #[tokio::test]
     async fn test_verify_transaction_inclusion_with_heights_empty_coinbase_proof_rejected(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
-        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&contract, &user_account).await?;
+        let env = init_contract().await?;
+        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&env).await?;
 
-        let result = user_account
-            .view(contract.id(), "verify_transaction_inclusion_with_heights")
-            .args_borsh(TxInclusionProof {
-                tx_id: tx_hash,
-                tx_block_blockhash: block.block_hash(),
-                tx_index: 1,
-                merkle_proof: vec![coinbase_hash],
-                coinbase_tx_id: H256::default(),
-                coinbase_merkle_proof: vec![],
-            })
-            .await;
-
+        let err = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion_with_heights",
+                TxInclusionProof {
+                    tx_id: tx_hash,
+                    tx_block_blockhash: block.block_hash(),
+                    tx_index: 1,
+                    merkle_proof: vec![coinbase_hash],
+                    coinbase_tx_id: H256::default(),
+                    coinbase_merkle_proof: vec![],
+                },
+            )
+            .read_only_raw()
+            .fetch_from(&env.network)
+            .await
+            .expect_err("An empty coinbase proof must be rejected: the coinbase check is mandatory")
+            .to_string();
         assert!(
-            result.is_err(),
-            "An empty coinbase proof must be rejected: the coinbase check is mandatory"
+            err.contains("should have the same length"),
+            "unexpected error: {err}"
         );
 
         Ok(())
@@ -1249,24 +1321,30 @@ mod test_basics {
     #[tokio::test]
     async fn test_verify_transaction_inclusion_with_heights_empty_coinbase_proof_nonzero_id(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
-        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&contract, &user_account).await?;
+        let env = init_contract().await?;
+        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&env).await?;
 
-        let result = user_account
-            .view(contract.id(), "verify_transaction_inclusion_with_heights")
-            .args_borsh(TxInclusionProof {
-                tx_id: tx_hash,
-                tx_block_blockhash: block.block_hash(),
-                tx_index: 1,
-                merkle_proof: vec![coinbase_hash.clone()],
-                coinbase_tx_id: coinbase_hash,
-                coinbase_merkle_proof: vec![],
-            })
-            .await;
-
+        let err = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion_with_heights",
+                TxInclusionProof {
+                    tx_id: tx_hash,
+                    tx_block_blockhash: block.block_hash(),
+                    tx_index: 1,
+                    merkle_proof: vec![coinbase_hash.clone()],
+                    coinbase_tx_id: coinbase_hash,
+                    coinbase_merkle_proof: vec![],
+                },
+            )
+            .read_only_raw()
+            .fetch_from(&env.network)
+            .await
+            .expect_err("An empty coinbase proof must be rejected regardless of coinbase_tx_id")
+            .to_string();
         assert!(
-            result.is_err(),
-            "An empty coinbase proof must be rejected regardless of coinbase_tx_id"
+            err.contains("should have the same length"),
+            "unexpected error: {err}"
         );
 
         Ok(())
@@ -1279,25 +1357,30 @@ mod test_basics {
     #[tokio::test]
     async fn test_verify_transaction_inclusion_with_heights_empty_merkle_proof(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
-        let (block, _coinbase_hash, _tx_hash) =
-            submit_two_tx_block(&contract, &user_account).await?;
+        let env = init_contract().await?;
+        let (block, _coinbase_hash, _tx_hash) = submit_two_tx_block(&env).await?;
 
-        let result = user_account
-            .view(contract.id(), "verify_transaction_inclusion_with_heights")
-            .args_borsh(TxInclusionProof {
-                tx_id: H256::default(),
-                tx_block_blockhash: block.block_hash(),
-                tx_index: 0,
-                merkle_proof: vec![],
-                coinbase_tx_id: block.merkle_root.clone(),
-                coinbase_merkle_proof: vec![],
-            })
-            .await;
-
+        let err = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion_with_heights",
+                TxInclusionProof {
+                    tx_id: H256::default(),
+                    tx_block_blockhash: block.block_hash(),
+                    tx_index: 0,
+                    merkle_proof: vec![],
+                    coinbase_tx_id: block.merkle_root.clone(),
+                    coinbase_merkle_proof: vec![],
+                },
+            )
+            .read_only_raw()
+            .fetch_from(&env.network)
+            .await
+            .expect_err("Should fail when the transaction merkle proof is empty")
+            .to_string();
         assert!(
-            result.is_err(),
-            "Should fail when the transaction merkle proof is empty"
+            err.contains("Merkle proof is empty"),
+            "unexpected error: {err}"
         );
 
         Ok(())
@@ -1309,23 +1392,29 @@ mod test_basics {
     #[tokio::test]
     async fn test_verify_transaction_inclusion_with_heights_block_not_found(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
+        let env = init_contract().await?;
 
-        let result = user_account
-            .view(contract.id(), "verify_transaction_inclusion_with_heights")
-            .args_borsh(TxInclusionProof {
-                tx_id: H256::default(),
-                tx_block_blockhash: H256::default(),
-                tx_index: 0,
-                merkle_proof: vec![H256::default()],
-                coinbase_tx_id: H256::default(),
-                coinbase_merkle_proof: vec![H256::default()],
-            })
-            .await;
-
+        let err = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion_with_heights",
+                TxInclusionProof {
+                    tx_id: H256::default(),
+                    tx_block_blockhash: H256::default(),
+                    tx_index: 0,
+                    merkle_proof: vec![H256::default()],
+                    coinbase_tx_id: H256::default(),
+                    coinbase_merkle_proof: vec![H256::default()],
+                },
+            )
+            .read_only_raw()
+            .fetch_from(&env.network)
+            .await
+            .expect_err("Should fail when the referenced block is not in the mainchain")
+            .to_string();
         assert!(
-            result.is_err(),
-            "Should fail when the referenced block is not in the mainchain"
+            err.contains("block does not belong to the current main chain"),
+            "unexpected error: {err}"
         );
 
         Ok(())
@@ -1336,24 +1425,29 @@ mod test_basics {
     #[tokio::test]
     async fn test_verify_transaction_inclusion_with_heights_reports_tip_above_tx_block(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
-        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&contract, &user_account).await?;
+        let env = init_contract().await?;
+        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&env).await?;
 
         // tx block is at height 1 and is the tip; add 5 blocks -> tip at height 6.
-        let tip = extend_chain(&contract, &user_account, &block, 5).await?;
+        let tip = extend_chain(&env, &block, 5).await?;
 
-        let result: Option<TxInclusionInfo> = user_account
-            .view(contract.id(), "verify_transaction_inclusion_with_heights")
-            .args_borsh(TxInclusionProof {
-                tx_id: tx_hash.clone(),
-                tx_block_blockhash: block.block_hash(),
-                tx_index: 1,
-                merkle_proof: vec![coinbase_hash.clone()],
-                coinbase_tx_id: coinbase_hash,
-                coinbase_merkle_proof: vec![tx_hash],
-            })
+        let result: Option<TxInclusionInfo> = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion_with_heights",
+                TxInclusionProof {
+                    tx_id: tx_hash.clone(),
+                    tx_block_blockhash: block.block_hash(),
+                    tx_index: 1,
+                    merkle_proof: vec![coinbase_hash.clone()],
+                    coinbase_tx_id: coinbase_hash,
+                    coinbase_merkle_proof: vec![tx_hash],
+                },
+            )
+            .read_only()
+            .fetch_from(&env.network)
             .await?
-            .json()?;
+            .data;
 
         let info = result.expect("Valid inclusion proof should return Some(TxInclusionInfo)");
         assert_eq!(
@@ -1366,18 +1460,28 @@ mod test_basics {
         );
 
         // Cross-check both heights against the contract's own height index.
-        let tx_block_height: Option<u64> = contract
-            .view("get_height_by_block_hash")
-            .args_json(json!({ "blockhash": block.block_hash() }))
+        let tx_block_height: Option<u64> = env
+            .contract
+            .call_function(
+                "get_height_by_block_hash",
+                json!({ "blockhash": block.block_hash() }),
+            )
+            .read_only()
+            .fetch_from(&env.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(tx_block_height, Some(info.tx_block_height));
 
-        let tip_height: Option<u64> = contract
-            .view("get_height_by_block_hash")
-            .args_json(json!({ "blockhash": tip.block_hash() }))
+        let tip_height: Option<u64> = env
+            .contract
+            .call_function(
+                "get_height_by_block_hash",
+                json!({ "blockhash": tip.block_hash() }),
+            )
+            .read_only()
+            .fetch_from(&env.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(tip_height, Some(info.mainchain_tip_height));
 
         Ok(())
@@ -1388,23 +1492,28 @@ mod test_basics {
     #[tokio::test]
     async fn test_verify_transaction_inclusion_with_heights_tip_tracks_deeper_chain(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
-        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&contract, &user_account).await?;
+        let env = init_contract().await?;
+        let (block, coinbase_hash, tx_hash) = submit_two_tx_block(&env).await?;
 
-        let _tip = extend_chain(&contract, &user_account, &block, 10).await?;
+        let _tip = extend_chain(&env, &block, 10).await?;
 
-        let result: Option<TxInclusionInfo> = user_account
-            .view(contract.id(), "verify_transaction_inclusion_with_heights")
-            .args_borsh(TxInclusionProof {
-                tx_id: tx_hash.clone(),
-                tx_block_blockhash: block.block_hash(),
-                tx_index: 1,
-                merkle_proof: vec![coinbase_hash.clone()],
-                coinbase_tx_id: coinbase_hash,
-                coinbase_merkle_proof: vec![tx_hash],
-            })
+        let result: Option<TxInclusionInfo> = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion_with_heights",
+                TxInclusionProof {
+                    tx_id: tx_hash.clone(),
+                    tx_block_blockhash: block.block_hash(),
+                    tx_index: 1,
+                    merkle_proof: vec![coinbase_hash.clone()],
+                    coinbase_tx_id: coinbase_hash,
+                    coinbase_merkle_proof: vec![tx_hash],
+                },
+            )
+            .read_only()
+            .fetch_from(&env.network)
             .await?
-            .json()?;
+            .data;
 
         let info = result.expect("Valid inclusion proof should return Some(TxInclusionInfo)");
         assert_eq!(info.tx_block_height, 1);
@@ -1421,21 +1530,15 @@ mod test_basics {
     async fn test_verify_transaction_inclusion_with_heights_stable_after_gc(
     ) -> Result<(), Box<dyn std::error::Error>> {
         // gc_threshold = 5: at most 5 mainchain blocks are kept.
-        let (contract, user_account) = init_contract_with_gc(5).await?;
+        let env = init_contract_with_gc(5).await?;
 
         // Blocks below the tx block: genesis(0) -> b1(1) -> b2(2) -> b3(3).
-        let b3 = extend_chain(&contract, &user_account, &genesis_block_header(), 3).await?;
+        let b3 = extend_chain(&env, &genesis_block_header(), 3).await?;
 
         // The tx block on top of b3 -> height 4. Chain is now exactly 5 blocks
         // (heights 0..4), so no GC has happened yet and genesis is still stored.
-        let (tx_block, coinbase_hash, tx_hash) = submit_two_tx_block_on(
-            &contract,
-            &user_account,
-            b3.block_hash(),
-            1_231_006_700,
-            7_000,
-        )
-        .await?;
+        let (tx_block, coinbase_hash, tx_hash) =
+            submit_two_tx_block_on(&env, b3.block_hash(), 1_231_006_700, 7_000).await?;
 
         let proof = TxInclusionProof {
             tx_id: tx_hash.clone(),
@@ -1447,41 +1550,51 @@ mod test_basics {
         };
 
         // --- Before pruning: tx block at height 4, tip at height 4, genesis present.
-        let before: Option<TxInclusionInfo> = user_account
-            .view(contract.id(), "verify_transaction_inclusion_with_heights")
-            .args_borsh(proof.clone())
+        let before: Option<TxInclusionInfo> = env
+            .contract
+            .call_function_borsh("verify_transaction_inclusion_with_heights", proof.clone())
+            .read_only()
+            .fetch_from(&env.network)
             .await?
-            .json()?;
+            .data;
         let before = before.expect("tx block should be verifiable before GC");
         assert_eq!(before.tx_block_height, 4);
         assert_eq!(before.mainchain_tip_height, 4);
 
-        let genesis_height: Option<u64> = contract
-            .view("get_height_by_block_hash")
-            .args_json(json!({ "blockhash": genesis_block_header().block_hash() }))
+        let genesis_height: Option<u64> = env
+            .contract
+            .call_function(
+                "get_height_by_block_hash",
+                json!({ "blockhash": genesis_block_header().block_hash() }),
+            )
+            .read_only()
+            .fetch_from(&env.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(genesis_height, Some(0), "genesis is still stored before GC");
 
         // Grow the chain by 3 -> tip reaches height 7. Each submission pushes the
         // mainchain past gc_threshold=5, so the oldest blocks (genesis, b1, b2)
         // are pruned. An explicit run_mainchain_gc confirms there is nothing left
         // to trim afterwards.
-        extend_chain(&contract, &user_account, &tx_block, 3).await?;
-        let outcome = user_account
-            .call(contract.id(), "run_mainchain_gc")
-            .args_json(json!({ "batch_size": 100 }))
+        extend_chain(&env, &tx_block, 3).await?;
+        env.contract
+            .call_function("run_mainchain_gc", json!({ "batch_size": 100 }))
+            .transaction()
             .max_gas()
-            .transact()
-            .await?;
-        assert!(outcome.is_success());
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
         // --- After pruning: the tx block KEPT height 4; only the tip moved to 7.
-        let after: Option<TxInclusionInfo> = user_account
-            .view(contract.id(), "verify_transaction_inclusion_with_heights")
-            .args_borsh(proof)
+        let after: Option<TxInclusionInfo> = env
+            .contract
+            .call_function_borsh("verify_transaction_inclusion_with_heights", proof)
+            .read_only()
+            .fetch_from(&env.network)
             .await?
-            .json()?;
+            .data;
         let after = after.expect("tx block must still be verifiable after GC");
         assert_eq!(
             after.tx_block_height, before.tx_block_height,
@@ -1491,18 +1604,28 @@ mod test_basics {
         assert_eq!(after.mainchain_tip_height, 7, "tip advanced to height 7");
 
         // The first blocks were actually removed, while the tx block survives.
-        let genesis_height: Option<u64> = contract
-            .view("get_height_by_block_hash")
-            .args_json(json!({ "blockhash": genesis_block_header().block_hash() }))
+        let genesis_height: Option<u64> = env
+            .contract
+            .call_function(
+                "get_height_by_block_hash",
+                json!({ "blockhash": genesis_block_header().block_hash() }),
+            )
+            .read_only()
+            .fetch_from(&env.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(genesis_height, None, "genesis must be pruned by GC");
 
-        let tx_block_height: Option<u64> = contract
-            .view("get_height_by_block_hash")
-            .args_json(json!({ "blockhash": tx_block.block_hash() }))
+        let tx_block_height: Option<u64> = env
+            .contract
+            .call_function(
+                "get_height_by_block_hash",
+                json!({ "blockhash": tx_block.block_hash() }),
+            )
+            .read_only()
+            .fetch_from(&env.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(tx_block_height, Some(4), "tx block survived GC at height 4");
 
         Ok(())
@@ -1514,17 +1637,16 @@ mod test_basics {
     #[tokio::test]
     async fn test_verify_transaction_inclusion_with_heights_fork_block(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_contract().await?;
+        let env = init_contract().await?;
 
         // Build a high-work main chain: genesis(0) -> b1(1) -> b2(2) -> b3(3).
-        let _b3 = extend_chain(&contract, &user_account, &genesis_block_header(), 3).await?;
+        let _b3 = extend_chain(&env, &genesis_block_header(), 3).await?;
 
         // Submit the 2-tx block as a single block on genesis. Its accumulated work
         // is below the main-chain tip, so it is stored as a FORK (not promoted) and
         // gets no main-chain height.
         let (fork_block, coinbase_hash, tx_hash) = submit_two_tx_block_on(
-            &contract,
-            &user_account,
+            &env,
             genesis_block_header().block_hash(),
             1_231_006_700,
             7_000,
@@ -1532,11 +1654,16 @@ mod test_basics {
         .await?;
 
         // Sanity: the fork block is not indexed on the main chain.
-        let fork_height: Option<u64> = contract
-            .view("get_height_by_block_hash")
-            .args_json(json!({ "blockhash": fork_block.block_hash() }))
+        let fork_height: Option<u64> = env
+            .contract
+            .call_function(
+                "get_height_by_block_hash",
+                json!({ "blockhash": fork_block.block_hash() }),
+            )
+            .read_only()
+            .fetch_from(&env.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(
             fork_height, None,
             "the tx block must be on a fork, not the main chain"
@@ -1544,21 +1671,27 @@ mod test_basics {
 
         // Even with a valid coinbase + tx proof, verification fails: the block is
         // not part of the current main chain.
-        let result = user_account
-            .view(contract.id(), "verify_transaction_inclusion_with_heights")
-            .args_borsh(TxInclusionProof {
-                tx_id: tx_hash.clone(),
-                tx_block_blockhash: fork_block.block_hash(),
-                tx_index: 1,
-                merkle_proof: vec![coinbase_hash.clone()],
-                coinbase_tx_id: coinbase_hash,
-                coinbase_merkle_proof: vec![tx_hash],
-            })
-            .await;
-
+        let err = env
+            .contract
+            .call_function_borsh(
+                "verify_transaction_inclusion_with_heights",
+                TxInclusionProof {
+                    tx_id: tx_hash.clone(),
+                    tx_block_blockhash: fork_block.block_hash(),
+                    tx_index: 1,
+                    merkle_proof: vec![coinbase_hash.clone()],
+                    coinbase_tx_id: coinbase_hash,
+                    coinbase_merkle_proof: vec![tx_hash],
+                },
+            )
+            .read_only_raw()
+            .fetch_from(&env.network)
+            .await
+            .expect_err("A tx whose block is on a fork must not be found on the main chain")
+            .to_string();
         assert!(
-            result.is_err(),
-            "A tx whose block is on a fork must not be found on the main chain"
+            err.contains("block does not belong to the current main chain"),
+            "unexpected error: {err}"
         );
 
         Ok(())

@@ -1,9 +1,14 @@
 #[cfg(feature = "zcash")]
+mod common;
+
+#[cfg(feature = "zcash")]
 mod test_zcash {
+    use crate::common::TestEnv;
     use btc_types::contract_args::InitArgs;
     use btc_types::header::{ExtendedHeader, Header};
+    use near_api::{types::transaction::result::TransactionResult, Contract};
+    use near_sdk::AccountId;
     use near_sdk::NearToken;
-    use near_workspaces::{cargo_near_build, Account, Contract};
     use serde_json::json;
     use std::fs::File;
     use std::io::BufReader;
@@ -27,49 +32,25 @@ mod test_zcash {
         std::fs::read(&file).unwrap()
     }
 
-    /// Grant the `UnrestrictedSubmitBlocks` role to an account so it passes the
-    /// `#[trusted_relayer]` guard on `submit_blocks`. The contract itself is the
-    /// super admin (set during `init`), so it can grant any role.
-    async fn grant_relayer_role(
-        contract: &Contract,
-        account: &Account,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let outcome = contract
-            .call("acl_grant_role")
-            .args_json(json!({
-                "role": "UnrestrictedSubmitBlocks",
-                "account_id": account.id(),
-            }))
-            .transact()
-            .await?;
-        assert!(
-            outcome.is_success(),
-            "Failed to grant role: {:?}",
-            outcome.failures()
-        );
-        Ok(())
-    }
-
-    async fn init_zcash_contract() -> Result<(Contract, Account), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_zcash_genesis().await?;
+    async fn init_zcash_contract() -> Result<TestEnv, Box<dyn std::error::Error>> {
+        let env = init_zcash_genesis().await?;
 
         // 11 blocks for MTP + 17 for the pre-NU7 averaging window
-        let outcome = bootstrap(
-            &contract,
-            contract.as_account(),
+        bootstrap(
+            &env,
+            env.contract.account_id(),
             read_zcash_blocks()[1..29].to_vec(),
         )
-        .await?;
-        assert!(outcome.is_success(), "{:?}", outcome.failures());
+        .await?
+        .assert_success();
 
-        Ok((contract, user_account))
+        Ok(env)
     }
 
-    async fn init_zcash_genesis() -> Result<(Contract, Account), Box<dyn std::error::Error>> {
-        let sandbox = near_workspaces::sandbox().await?;
+    async fn init_zcash_genesis() -> Result<TestEnv, Box<dyn std::error::Error>> {
         let contract_wasm = build_contract().await;
 
-        let contract = sandbox.dev_deploy(&contract_wasm).await?;
+        let env = TestEnv::deploy(contract_wasm).await?;
 
         let initial_blocks = read_zcash_blocks();
         let genesis_block = initial_blocks[0].clone();
@@ -83,72 +64,81 @@ mod test_zcash {
             genesis_block,
         };
 
-        let outcome = contract
-            .call("init")
-            .args_json(json!({
-                "args": serde_json::to_value(args).unwrap(),
-            }))
+        env.contract
+            .call_function(
+                "init",
+                json!({
+                    "args": serde_json::to_value(args).unwrap(),
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
-            .await?;
-        assert!(outcome.is_success(), "{:?}", outcome.failures());
+            .with_signer(env.contract.account_id().clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
-        let user_account = sandbox.dev_create_account().await?;
-        grant_relayer_role(&contract, &user_account).await?;
+        env.grant_relayer_role().await?;
 
-        Ok((contract, user_account))
+        Ok(env)
     }
 
     #[tokio::test]
     async fn test_bootstrap_blocks_is_private() -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, relayer) = init_zcash_genesis().await?;
+        let env = init_zcash_genesis().await?;
 
-        let outcome = bootstrap(&contract, &relayer, read_zcash_blocks()[1..29].to_vec()).await?;
+        let failure = bootstrap(&env, &env.user_account, read_zcash_blocks()[1..29].to_vec())
+            .await?
+            .assert_failure();
         assert!(
-            format!("{:?}", outcome.failures()).contains("Method bootstrap_blocks is private"),
-            "{:?}",
-            outcome.failures()
+            failure
+                .to_string()
+                .contains("Method bootstrap_blocks is private"),
+            "{failure}"
         );
 
-        let outcome = submit(&contract, &relayer, read_zcash_blocks()[1..2].to_vec()).await?;
+        let failure = submit(&env, &env.user_account, read_zcash_blocks()[1..2].to_vec())
+            .await?
+            .assert_failure();
         assert!(
-            format!("{:?}", outcome.failures()).contains("ERR_BOOTSTRAP_IN_PROGRESS"),
-            "{:?}",
-            outcome.failures()
+            failure.to_string().contains("ERR_BOOTSTRAP_IN_PROGRESS"),
+            "{failure}"
         );
 
         Ok(())
     }
 
     async fn submit(
-        contract: &Contract,
-        relayer: &Account,
+        env: &TestEnv,
+        relayer: &AccountId,
         headers: Vec<Header>,
-    ) -> Result<near_workspaces::result::ExecutionFinalResult, Box<dyn std::error::Error>> {
-        call_with_headers(contract, relayer, "submit_blocks", headers).await
+    ) -> Result<TransactionResult, Box<dyn std::error::Error>> {
+        call_with_headers(env, relayer, "submit_blocks", headers).await
     }
 
     async fn bootstrap(
-        contract: &Contract,
-        relayer: &Account,
+        env: &TestEnv,
+        relayer: &AccountId,
         headers: Vec<Header>,
-    ) -> Result<near_workspaces::result::ExecutionFinalResult, Box<dyn std::error::Error>> {
-        call_with_headers(contract, relayer, "bootstrap_blocks", headers).await
+    ) -> Result<TransactionResult, Box<dyn std::error::Error>> {
+        call_with_headers(env, relayer, "bootstrap_blocks", headers).await
     }
 
     async fn call_with_headers(
-        contract: &Contract,
-        relayer: &Account,
+        env: &TestEnv,
+        relayer: &AccountId,
         method: &str,
         headers: Vec<Header>,
-    ) -> Result<near_workspaces::result::ExecutionFinalResult, Box<dyn std::error::Error>> {
+    ) -> Result<TransactionResult, Box<dyn std::error::Error>> {
         let num_headers = u128::try_from(headers.len()).unwrap();
-        Ok(relayer
-            .call(contract.id(), method)
-            .args_borsh(headers)
+        Ok(env
+            .contract
+            .call_function_borsh(method, headers)
+            .transaction()
             .deposit(STORAGE_DEPOSIT_PER_BLOCK.saturating_mul(num_headers))
             .max_gas()
-            .transact()
+            .with_signer(relayer.clone(), env.signer.clone())
+            .send_to(&env.network)
             .await?)
     }
 
@@ -159,121 +149,101 @@ mod test_zcash {
         serde_json::from_reader(reader).expect("Unable to parse JSON")
     }
 
-    /// Fetches the wasm currently deployed on a mainnet account via plain RPC.
-    /// (`near_workspaces::mainnet()` is not used because its client fails to
-    /// parse responses from current mainnet nodes.)
-    async fn fetch_mainnet_wasm(account_id: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        use base64::Engine;
-
-        let response: serde_json::Value = reqwest::Client::new()
-            .post("https://rpc.mainnet.near.org")
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": "dontcare",
-                "method": "query",
-                "params": {
-                    "request_type": "view_code",
-                    "finality": "final",
-                    "account_id": account_id,
-                },
-            }))
-            .send()
-            .await?
-            .json()
-            .await?;
-
-        let code_base64 = response["result"]["code_base64"]
-            .as_str()
-            .unwrap_or_else(|| panic!("no code_base64 in response: {response}"));
-        Ok(base64::engine::general_purpose::STANDARD.decode(code_base64)?)
-    }
-
-    /// Initializes a sandbox contract from the wasm currently deployed on
-    /// mainnet (`zcash-client.bridge.near`)
+    /// Initializes a sandbox contract from the wasm of `zcash-client.bridge.near`
+    /// (0.6.1, code hash `6kwZQAJ2fHi23MCJN9CYrNu3YxgcRUqDZjNo1LN3U2av`).
+    /// Replace the file when a new version is deployed to mainnet.
     #[tokio::test]
     async fn test_migration_from_mainnet_wasm() -> Result<(), Box<dyn std::error::Error>> {
-        let sandbox = near_workspaces::sandbox().await?;
-        let old_wasm = fetch_mainnet_wasm("zcash-client.bridge.near").await?;
+        let old_wasm = std::fs::read("./tests/data/zcash_client-0_6_1.wasm")?;
 
-        let contract = sandbox.dev_deploy(&old_wasm).await?;
+        let env = TestEnv::deploy(old_wasm).await?;
 
-        // The mainnet wasm (0.6.1) takes `genesis_block` in `InitArgs` and bootstraps separately.
+        // The old wasm takes `genesis_block` in `InitArgs` and bootstraps separately.
         let initial_blocks = read_zcash_blocks();
-        let outcome = contract
-            .call("init")
-            .args_json(json!({ "args": {
-                "genesis_block_hash": initial_blocks[0].block_hash(),
-                "genesis_block_height": 2940821,
-                "skip_pow_verification": false,
-                "gc_threshold": 2000,
-                "network": btc_types::network::Network::Mainnet,
-                "genesis_block": initial_blocks[0],
-            }}))
+        env.contract
+            .call_function(
+                "init",
+                json!({ "args": {
+                    "genesis_block_hash": initial_blocks[0].block_hash(),
+                    "genesis_block_height": 2940821,
+                    "skip_pow_verification": false,
+                    "gc_threshold": 2000,
+                    "network": btc_types::network::Network::Mainnet,
+                    "genesis_block": initial_blocks[0],
+                }}),
+            )
+            .transaction()
             .max_gas()
-            .transact()
-            .await?;
-        assert!(outcome.is_success(), "{:?}", outcome.failures());
+            .with_signer(env.contract.account_id().clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
-        let outcome = bootstrap(
-            &contract,
-            contract.as_account(),
+        bootstrap(
+            &env,
+            env.contract.account_id(),
             initial_blocks[1..29].to_vec(),
         )
-        .await?;
-        assert!(outcome.is_success(), "{:?}", outcome.failures());
+        .await?
+        .assert_success();
 
         // Upgrade to the current wasm.
         let new_wasm = build_contract().await;
-        contract
-            .as_account()
-            .deploy(&new_wasm)
+        Contract::deploy(env.contract.account_id().clone())
+            .use_code(new_wasm)
+            .without_init_call()
+            .with_signer(env.signer.clone())
+            .send_to(&env.network)
             .await?
             .into_result()?;
 
-        let outcome = contract
-            .call("migrate")
-            .args_json(json!({}))
+        env.contract
+            .call_function("migrate", json!({}))
+            .transaction()
             .max_gas()
-            .transact()
-            .await?;
-        assert!(outcome.is_success(), "{:?}", outcome.failures());
+            .with_signer(env.contract.account_id().clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
         // State is intact after the migration and the contract is functional.
-        let last_header = contract
-            .view("get_last_block_header")
-            .args_json(json!({}))
+        let last_header = env
+            .contract
+            .call_function("get_last_block_header", json!({}))
+            .read_only::<ExtendedHeader>()
+            .fetch_from(&env.network)
             .await?
-            .json::<ExtendedHeader>()?;
+            .data;
         assert_eq!(last_header.block_header, initial_blocks[28].clone().into());
 
-        let user_account = sandbox.dev_create_account().await?;
-        grant_relayer_role(&contract, &user_account).await?;
-        let outcome = user_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh(initial_blocks[29..32].to_vec())
+        env.grant_relayer_role().await?;
+        env.contract
+            .call_function_borsh("submit_blocks", initial_blocks[29..32].to_vec())
+            .transaction()
             .max_gas()
             .deposit(STORAGE_DEPOSIT_PER_BLOCK.saturating_mul(3))
-            .transact()
-            .await?;
-        assert!(outcome.is_success(), "{:?}", outcome.failures());
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
         Ok(())
     }
 
     #[tokio::test]
     async fn test_init() -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, _user_account) = init_zcash_contract().await?;
+        let env = init_zcash_contract().await?;
 
-        let outcome = contract
-            .view("get_last_block_header")
-            .args_json(json!({}))
-            .await?;
+        let last_header = env
+            .contract
+            .call_function("get_last_block_header", json!({}))
+            .read_only::<ExtendedHeader>()
+            .fetch_from(&env.network)
+            .await?
+            .data;
 
         let blocks = read_zcash_blocks();
-        assert_eq!(
-            outcome.json::<ExtendedHeader>()?.block_header,
-            blocks[28].clone().into()
-        );
+        assert_eq!(last_header.block_header, blocks[28].clone().into());
 
         Ok(())
     }
@@ -284,9 +254,8 @@ mod test_zcash {
     async fn init_synthetic_testnet(
         genesis_block_height: u64,
         num_bootstrap_blocks: usize,
-    ) -> Result<(Contract, Account, Vec<Header>), Box<dyn std::error::Error>> {
-        let sandbox = near_workspaces::sandbox().await?;
-        let contract = sandbox.dev_deploy(&build_contract().await).await?;
+    ) -> Result<(TestEnv, Vec<Header>), Box<dyn std::error::Error>> {
+        let env = TestEnv::deploy(build_contract().await).await?;
 
         let mut headers: Vec<Header> = vec![read_zcash_blocks()[0].clone()];
         for _ in 0..num_bootstrap_blocks {
@@ -305,53 +274,55 @@ mod test_zcash {
             network: btc_types::network::Network::Testnet,
             genesis_block: headers[0].clone(),
         };
-        let outcome = contract
-            .call("init")
-            .args_json(json!({ "args": serde_json::to_value(args).unwrap() }))
+        env.contract
+            .call_function(
+                "init",
+                json!({ "args": serde_json::to_value(args).unwrap() }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
-            .await?;
-        assert!(outcome.is_success(), "{:?}", outcome.failures());
+            .with_signer(env.contract.account_id().clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
-        let user_account = sandbox.dev_create_account().await?;
-        grant_relayer_role(&contract, &user_account).await?;
+        env.grant_relayer_role().await?;
 
         let mut max_batch_gas = 0;
         for batch in headers[1..num_bootstrap_blocks].chunks(15) {
-            let outcome = bootstrap(&contract, contract.as_account(), batch.to_vec()).await?;
-            assert!(outcome.is_success(), "{:?}", outcome.failures());
-            max_batch_gas = max_batch_gas.max(outcome.total_gas_burnt.as_tgas());
+            let result = bootstrap(&env, env.contract.account_id(), batch.to_vec())
+                .await?
+                .assert_success();
+            max_batch_gas = max_batch_gas.max(result.total_gas_burnt.as_tgas());
         }
         println!("max bootstrap batch gas: {max_batch_gas} Tgas");
 
-        let last_header = contract
-            .view("get_last_block_header")
-            .args_json(json!({}))
+        let last_header = env
+            .contract
+            .call_function("get_last_block_header", json!({}))
+            .read_only::<ExtendedHeader>()
+            .fetch_from(&env.network)
             .await?
-            .json::<ExtendedHeader>()?;
+            .data;
         assert_eq!(
             last_header.block_height,
             genesis_block_height + u64::try_from(num_bootstrap_blocks).unwrap() - 1
         );
 
-        Ok((contract, user_account, headers))
+        Ok((env, headers))
     }
 
     /// Submits the first fully checked block with wrong `bits`, so it fails right
     /// after reading the whole averaging window. Returns the burnt gas.
     async fn fully_checked_block_gas(
-        contract: &Contract,
-        relayer: &Account,
+        env: &TestEnv,
+        relayer: &AccountId,
         mut header: Header,
     ) -> Result<u64, Box<dyn std::error::Error>> {
         header.bits = 0x1d00ffff;
-        let outcome = submit(contract, relayer, vec![header]).await?;
-        assert!(
-            format!("{:?}", outcome.failures()).contains("bad-diffbits"),
-            "{:?}",
-            outcome.failures()
-        );
-        Ok(outcome.total_gas_burnt.as_gas())
+        let failure = submit(env, relayer, vec![header]).await?.assert_failure();
+        assert!(failure.to_string().contains("bad-diffbits"), "{failure}");
+        Ok(failure.total_gas_burnt.as_gas())
     }
 
     /// Bootstraps 11 + 102 blocks right before the testnet NU7 activation in
@@ -362,20 +333,22 @@ mod test_zcash {
         let activation_height = config.nu7_activation_height.unwrap();
         let num_bootstrap_blocks = 1 + 11 + 102;
 
-        let (contract, user_account, headers) = init_synthetic_testnet(
+        let (env, headers) = init_synthetic_testnet(
             activation_height - u64::try_from(num_bootstrap_blocks).unwrap(),
             num_bootstrap_blocks,
         )
         .await?;
 
-        // The synthetic block at the activation height has no valid Equihash solution
-        let outcome = submit(
-            &contract,
-            &user_account,
+        // The synthetic block has the wrong `bits`, so it fails after the averaging window is read
+        let failure = submit(
+            &env,
+            &env.user_account,
             vec![headers[num_bootstrap_blocks].clone()],
         )
-        .await?;
-        assert!(outcome.is_failure());
+        .await?
+        .assert_failure()
+        .to_string();
+        assert!(failure.contains("bad-diffbits"), "{failure}");
 
         Ok(())
     }
@@ -387,24 +360,20 @@ mod test_zcash {
         let config = btc_types::network::get_zcash_config(btc_types::network::Network::Testnet);
         let activation_height = config.nu7_activation_height.unwrap();
 
-        let (contract, relayer, headers) =
-            init_synthetic_testnet(activation_height - 200, 1 + 11 + 17).await?;
+        let (env, headers) = init_synthetic_testnet(activation_height - 200, 1 + 11 + 17).await?;
         let pre_nu7_window_gas =
-            fully_checked_block_gas(&contract, &relayer, headers[29].clone()).await?;
+            fully_checked_block_gas(&env, &env.user_account, headers[29].clone()).await?;
 
-        let (contract, relayer, headers) =
-            init_synthetic_testnet(activation_height - 114, 1 + 11 + 102).await?;
+        let (env, headers) = init_synthetic_testnet(activation_height - 114, 1 + 11 + 102).await?;
         let post_nu7_window_gas =
-            fully_checked_block_gas(&contract, &relayer, headers[114].clone()).await?;
+            fully_checked_block_gas(&env, &env.user_account, headers[114].clone()).await?;
 
-        let (contract, relayer) = init_zcash_contract().await?;
+        let env = init_zcash_contract().await?;
         let blocks = read_zcash_blocks();
-        let outcome = submit(&contract, &relayer, blocks[29..30].to_vec()).await?;
-        assert!(outcome.is_success(), "{:?}", outcome.failures());
-        let real_one_block_gas = outcome.total_gas_burnt.as_gas();
-        let outcome = submit(&contract, &relayer, blocks[30..32].to_vec()).await?;
-        assert!(outcome.is_success(), "{:?}", outcome.failures());
-        let real_two_blocks_gas = outcome.total_gas_burnt.as_gas();
+        let outcome = submit(&env, &env.user_account, blocks[29..30].to_vec()).await?;
+        let real_one_block_gas = outcome.assert_success().total_gas_burnt.as_gas();
+        let outcome = submit(&env, &env.user_account, blocks[30..32].to_vec()).await?;
+        let real_two_blocks_gas = outcome.assert_success().total_gas_burnt.as_gas();
 
         let real_per_block_gas = real_two_blocks_gas - real_one_block_gas;
         let extra_window_gas = post_nu7_window_gas - pre_nu7_window_gas;
@@ -431,25 +400,27 @@ mod test_zcash {
 
     #[tokio::test]
     async fn test_block_submission() -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_zcash_contract().await?;
+        let env = init_zcash_contract().await?;
 
         let blocks = read_zcash_blocks();
 
-        let outcome = user_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh(blocks[29..32].to_vec())
+        env.contract
+            .call_function_borsh("submit_blocks", blocks[29..32].to_vec())
+            .transaction()
             .max_gas()
             .deposit(STORAGE_DEPOSIT_PER_BLOCK.saturating_mul(3))
-            .transact()
-            .await?;
-
-        assert!(outcome.is_success());
-
-        let last_header = contract
-            .view("get_last_block_header")
-            .args_json(json!({}))
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
             .await?
-            .json::<ExtendedHeader>()?;
+            .assert_success();
+
+        let last_header = env
+            .contract
+            .call_function("get_last_block_header", json!({}))
+            .read_only::<ExtendedHeader>()
+            .fetch_from(&env.network)
+            .await?
+            .data;
         assert_eq!(last_header.block_header, blocks[31].clone().into());
 
         assert_eq!(last_header.block_height, 2940852);
@@ -459,21 +430,23 @@ mod test_zcash {
 
     #[tokio::test]
     async fn test_block_submission_out_of_order() -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_zcash_contract().await?;
+        let env = init_zcash_contract().await?;
 
         let blocks = read_zcash_blocks();
 
-        let outcome = user_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh([blocks[30].clone()].to_vec())
+        let outcome = env
+            .contract
+            .call_function_borsh("submit_blocks", [blocks[30].clone()].to_vec())
+            .transaction()
             .max_gas()
             .deposit(STORAGE_DEPOSIT_PER_BLOCK.saturating_mul(3))
-            .transact()
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
             .await?;
 
-        assert!(outcome.is_failure());
-
-        assert!(format!("{:?}", outcome.failures()[0].clone().into_result())
+        assert!(outcome
+            .assert_failure()
+            .to_string()
             .contains("PrevBlockNotFound"));
 
         Ok(())
@@ -481,23 +454,25 @@ mod test_zcash {
 
     #[tokio::test]
     async fn test_block_submission_invalid_target() -> Result<(), Box<dyn std::error::Error>> {
-        let (contract, user_account) = init_zcash_contract().await?;
+        let env = init_zcash_contract().await?;
 
         let blocks = read_zcash_blocks();
         let mut invalid_block = blocks[29].clone();
         invalid_block.bits += 1;
 
-        let outcome = user_account
-            .call(contract.id(), "submit_blocks")
-            .args_borsh([invalid_block].to_vec())
+        let outcome = env
+            .contract
+            .call_function_borsh("submit_blocks", [invalid_block].to_vec())
+            .transaction()
             .max_gas()
             .deposit(STORAGE_DEPOSIT_PER_BLOCK.saturating_mul(3))
-            .transact()
+            .with_signer(env.user_account.clone(), env.signer.clone())
+            .send_to(&env.network)
             .await?;
 
-        assert!(outcome.is_failure());
-
-        assert!(format!("{:?}", outcome.failures()[0].clone().into_result())
+        assert!(outcome
+            .assert_failure()
+            .to_string()
             .contains("bad-diffbits: incorrect proof of work"));
 
         Ok(())

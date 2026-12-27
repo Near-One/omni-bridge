@@ -1,12 +1,12 @@
 #[cfg(test)]
 mod tests {
+    use near_api::{types::transaction::result::TransactionResult, Contract, NearToken};
     use near_sdk::{
         borsh,
         json_types::U128,
         serde_json::{self, json},
         AccountId,
     };
-    use near_workspaces::{types::NearToken, Account, Contract};
     use omni_types::{
         locker_args::{FinTransferArgs, StorageDepositAction},
         prover_result::{InitTransferMessage, ProverResult},
@@ -15,7 +15,7 @@ mod tests {
     use rstest::rstest;
 
     use crate::{
-        environment::TestEnvBuilder,
+        environment::{Node, TestEnvBuilder},
         helpers::tests::{
             account_n, base_eoa_address, build_artifacts, eth_eoa_address, eth_factory_address,
             eth_token_address, relayer_account_id, BuildArtifacts, NEP141_DEPOSIT,
@@ -23,10 +23,11 @@ mod tests {
     };
 
     struct TestSetup {
+        node: Node,
         token_contract: Contract,
         bridge_contract: Contract,
-        dao_account: Account,
-        relayer_account: Account,
+        dao_account: AccountId,
+        relayer_account: AccountId,
         required_balance_for_fin_transfer: NearToken,
     }
 
@@ -45,23 +46,33 @@ mod tests {
         let dao_account = env_builder.create_account(account_n(2)).await?;
         env_builder
             .bridge_contract
-            .call("acl_grant_role")
-            .args_json(json!({
-                "role": "DAO",
-                "account_id": dao_account.id(),
-            }))
+            .call_function(
+                "acl_grant_role",
+                json!({
+                    "role": "DAO",
+                    "account_id": dao_account,
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(
+                env_builder.bridge_contract.account_id().clone(),
+                env_builder.node.signer.clone(),
+            )
+            .send_to(&env_builder.node.network)
             .await?
             .into_result()?;
 
         let required_balance_for_fin_transfer: NearToken = env_builder
             .bridge_contract
-            .view("required_balance_for_fin_transfer")
+            .call_function("required_balance_for_fin_transfer", ())
+            .read_only()
+            .fetch_from(&env_builder.node.network)
             .await?
-            .json()?;
+            .data;
 
         Ok(TestSetup {
+            node: env_builder.node,
             token_contract: env_builder.token.contract,
             bridge_contract: env_builder.bridge_contract,
             dao_account,
@@ -91,47 +102,59 @@ mod tests {
     }
 
     async fn fund_bridge(
+        node: &Node,
         token_contract: &Contract,
         bridge_id: &AccountId,
         amount: u128,
     ) -> anyhow::Result<()> {
         token_contract
-            .call("ft_transfer")
-            .args_json(json!({
-                "receiver_id": bridge_id,
-                "amount": U128(amount),
-            }))
+            .call_function(
+                "ft_transfer",
+                json!({
+                    "receiver_id": bridge_id,
+                    "amount": U128(amount),
+                }),
+            )
+            .transaction()
             .deposit(NearToken::from_yoctonear(1))
             .max_gas()
-            .transact()
+            .with_signer(token_contract.account_id().clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()?;
         Ok(())
     }
 
     async fn ft_balance_of(
+        node: &Node,
         token_contract: &Contract,
         account_id: &AccountId,
     ) -> anyhow::Result<u128> {
         let balance: U128 = token_contract
-            .view("ft_balance_of")
-            .args_json(json!({ "account_id": account_id }))
+            .call_function("ft_balance_of", json!({ "account_id": account_id }))
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
+            .data;
         Ok(balance.0)
     }
 
     async fn is_transfer_finalised(
+        node: &Node,
         bridge_contract: &Contract,
         origin_nonce: u64,
     ) -> anyhow::Result<bool> {
         Ok(bridge_contract
-            .view("is_transfer_finalised")
-            .args_json(json!({
-                "transfer_id": { "origin_chain": "Eth", "origin_nonce": origin_nonce },
-            }))
+            .call_function(
+                "is_transfer_finalised",
+                json!({
+                    "transfer_id": { "origin_chain": "Eth", "origin_nonce": origin_nonce },
+                }),
+            )
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?)
+            .data)
     }
 
     /// Typed args for `fin_transfer_as_dao`. The `json!` macro goes through
@@ -170,22 +193,27 @@ mod tests {
 
     /// Calls the proof-based `fin_transfer` (the mock prover echoes `prover_args`).
     async fn fin_transfer_with_proof(
+        node: &Node,
         bridge_contract: &Contract,
-        relayer_account: &Account,
+        relayer_account: &AccountId,
         init_transfer: InitTransferMessage,
         storage_deposit_actions: Vec<StorageDepositAction>,
         deposit: NearToken,
-    ) -> anyhow::Result<near_workspaces::result::ExecutionFinalResult> {
-        Ok(relayer_account
-            .call(bridge_contract.id(), "fin_transfer")
-            .args_borsh(FinTransferArgs {
-                chain_kind: ChainKind::Eth,
-                storage_deposit_actions,
-                prover_args: borsh::to_vec(&ProverResult::InitTransfer(init_transfer))?,
-            })
+    ) -> anyhow::Result<TransactionResult> {
+        Ok(bridge_contract
+            .call_function_borsh(
+                "fin_transfer",
+                FinTransferArgs {
+                    chain_kind: ChainKind::Eth,
+                    storage_deposit_actions,
+                    prover_args: borsh::to_vec(&ProverResult::InitTransfer(init_transfer))?,
+                },
+            )
+            .transaction()
             .deposit(deposit)
             .max_gas()
-            .transact()
+            .with_signer(relayer_account.clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?)
     }
 
@@ -195,6 +223,7 @@ mod tests {
         build_artifacts: &BuildArtifacts,
     ) -> anyhow::Result<()> {
         let TestSetup {
+            node,
             token_contract,
             bridge_contract,
             dao_account,
@@ -203,17 +232,17 @@ mod tests {
         } = setup_contracts(build_artifacts).await?;
         let (amount, fee) = (1000, 1);
 
-        fund_bridge(&token_contract, bridge_contract.id(), amount).await?;
+        fund_bridge(&node, &token_contract, bridge_contract.account_id(), amount).await?;
 
         let storage_deposit_actions = vec![
             StorageDepositAction {
-                token_id: token_contract.id().clone(),
+                token_id: token_contract.account_id().clone(),
                 account_id: account_n(1),
                 storage_deposit_amount: Some(NEP141_DEPOSIT.as_yoctonear()),
             },
             StorageDepositAction {
-                token_id: token_contract.id().clone(),
-                account_id: dao_account.id().clone(),
+                token_id: token_contract.account_id().clone(),
+                account_id: dao_account.clone(),
                 storage_deposit_amount: Some(NEP141_DEPOSIT.as_yoctonear()),
             },
         ];
@@ -221,29 +250,40 @@ mod tests {
             .saturating_mul(2)
             .saturating_add(required_balance_for_fin_transfer);
 
-        dao_account
-            .call(bridge_contract.id(), "fin_transfer_as_dao")
-            .args_json(FinTransferAsDaoArgs {
-                init_transfer: init_transfer_message(OmniAddress::Near(account_n(1)), amount, fee),
-                storage_deposit_actions,
-            })
+        bridge_contract
+            .call_function(
+                "fin_transfer_as_dao",
+                FinTransferAsDaoArgs {
+                    init_transfer: init_transfer_message(
+                        OmniAddress::Near(account_n(1)),
+                        amount,
+                        fee,
+                    ),
+                    storage_deposit_actions,
+                },
+            )
+            .transaction()
             .deposit(attached_deposit)
             .max_gas()
-            .transact()
+            .with_signer(dao_account.clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()?;
 
         assert_eq!(
             amount - fee,
-            ft_balance_of(&token_contract, &account_n(1)).await?
+            ft_balance_of(&node, &token_contract, &account_n(1)).await?
         );
-        assert_eq!(fee, ft_balance_of(&token_contract, dao_account.id()).await?);
+        assert_eq!(
+            fee,
+            ft_balance_of(&node, &token_contract, &dao_account).await?
+        );
         assert_eq!(
             0,
-            ft_balance_of(&token_contract, bridge_contract.id()).await?
+            ft_balance_of(&node, &token_contract, bridge_contract.account_id()).await?
         );
 
-        assert!(is_transfer_finalised(&bridge_contract, 1).await?);
+        assert!(is_transfer_finalised(&node, &bridge_contract, 1).await?);
 
         Ok(())
     }
@@ -254,19 +294,24 @@ mod tests {
         build_artifacts: &BuildArtifacts,
     ) -> anyhow::Result<()> {
         let TestSetup {
+            node,
             bridge_contract,
             relayer_account,
             ..
         } = setup_contracts(build_artifacts).await?;
 
-        let err = relayer_account
-            .call(bridge_contract.id(), "fin_transfer_as_dao")
-            .args_json(FinTransferAsDaoArgs {
-                init_transfer: init_transfer_message(OmniAddress::Near(account_n(1)), 1000, 0),
-                storage_deposit_actions: Vec::new(),
-            })
+        let err = bridge_contract
+            .call_function(
+                "fin_transfer_as_dao",
+                FinTransferAsDaoArgs {
+                    init_transfer: init_transfer_message(OmniAddress::Near(account_n(1)), 1000, 0),
+                    storage_deposit_actions: Vec::new(),
+                },
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(relayer_account.clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()
             .expect_err("non-DAO caller must be rejected")
@@ -280,18 +325,23 @@ mod tests {
     }
 
     async fn get_locked_tokens(
+        node: &Node,
         bridge_contract: &Contract,
         chain_kind: ChainKind,
         token_id: &AccountId,
     ) -> anyhow::Result<u128> {
         let locked_tokens: Option<U128> = bridge_contract
-            .view("get_locked_tokens")
-            .args_json(json!({
-                "chain_kind": chain_kind,
-                "token_id": token_id,
-            }))
+            .call_function(
+                "get_locked_tokens",
+                json!({
+                    "chain_kind": chain_kind,
+                    "token_id": token_id,
+                }),
+            )
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
+            .data;
         Ok(locked_tokens.unwrap_or(U128(0)).0)
     }
 
@@ -301,6 +351,7 @@ mod tests {
         build_artifacts: &BuildArtifacts,
     ) -> anyhow::Result<()> {
         let TestSetup {
+            node,
             token_contract,
             bridge_contract,
             dao_account,
@@ -309,47 +360,69 @@ mod tests {
         } = setup_contracts(build_artifacts).await?;
         let (amount, fee) = (1000, 1);
 
-        let locked_eth_before =
-            get_locked_tokens(&bridge_contract, ChainKind::Eth, token_contract.id()).await?;
-        let locked_base_before =
-            get_locked_tokens(&bridge_contract, ChainKind::Base, token_contract.id()).await?;
+        let locked_eth_before = get_locked_tokens(
+            &node,
+            &bridge_contract,
+            ChainKind::Eth,
+            token_contract.account_id(),
+        )
+        .await?;
+        let locked_base_before = get_locked_tokens(
+            &node,
+            &bridge_contract,
+            ChainKind::Base,
+            token_contract.account_id(),
+        )
+        .await?;
 
         let required_balance_for_init_transfer: NearToken = bridge_contract
-            .view("required_balance_for_init_transfer")
-            .args_json(json!({ "msg": None::<String> }))
+            .call_function(
+                "required_balance_for_init_transfer",
+                json!({ "msg": None::<String> }),
+            )
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
+            .data;
 
         // No token payout on NEAR happens for a routed transfer, so no
         // storage deposit actions are needed.
-        dao_account
-            .call(bridge_contract.id(), "fin_transfer_as_dao")
-            .args_json(FinTransferAsDaoArgs {
-                init_transfer: init_transfer_message(base_eoa_address(), amount, fee),
-                storage_deposit_actions: Vec::new(),
-            })
+        bridge_contract
+            .call_function(
+                "fin_transfer_as_dao",
+                FinTransferAsDaoArgs {
+                    init_transfer: init_transfer_message(base_eoa_address(), amount, fee),
+                    storage_deposit_actions: Vec::new(),
+                },
+            )
+            .transaction()
             .deposit(
                 required_balance_for_fin_transfer
                     .saturating_add(required_balance_for_init_transfer),
             )
             .max_gas()
-            .transact()
+            .with_signer(dao_account.clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()?;
 
-        assert!(is_transfer_finalised(&bridge_contract, 1).await?);
+        assert!(is_transfer_finalised(&node, &bridge_contract, 1).await?);
 
         // The pending transfer message awaits the usual sign_transfer flow
         let transfer_message: TransferMessage = bridge_contract
-            .view("get_transfer_message")
-            .args_json(json!({
-                "transfer_id": TransferId {
-                    origin_chain: ChainKind::Eth,
-                    origin_nonce: 1,
-                },
-            }))
+            .call_function(
+                "get_transfer_message",
+                json!({
+                    "transfer_id": TransferId {
+                        origin_chain: ChainKind::Eth,
+                        origin_nonce: 1,
+                    },
+                }),
+            )
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(base_eoa_address(), transfer_message.recipient);
         assert_eq!(amount, transfer_message.amount.0);
         assert_eq!(fee, transfer_message.fee.fee.0);
@@ -357,11 +430,23 @@ mod tests {
         // Locked-token lanes moved: origin unlocked, destination locked
         assert_eq!(
             locked_eth_before - amount,
-            get_locked_tokens(&bridge_contract, ChainKind::Eth, token_contract.id()).await?
+            get_locked_tokens(
+                &node,
+                &bridge_contract,
+                ChainKind::Eth,
+                token_contract.account_id()
+            )
+            .await?
         );
         assert_eq!(
             locked_base_before + amount,
-            get_locked_tokens(&bridge_contract, ChainKind::Base, token_contract.id()).await?
+            get_locked_tokens(
+                &node,
+                &bridge_contract,
+                ChainKind::Base,
+                token_contract.account_id()
+            )
+            .await?
         );
         Ok(())
     }
@@ -372,6 +457,7 @@ mod tests {
         build_artifacts: &BuildArtifacts,
     ) -> anyhow::Result<()> {
         let TestSetup {
+            node,
             bridge_contract,
             dao_account,
             ..
@@ -381,14 +467,18 @@ mod tests {
         let mut init_transfer = init_transfer_message(OmniAddress::Near(account_n(1)), 1000, 0);
         init_transfer.sender = base_eoa_address();
 
-        let err = dao_account
-            .call(bridge_contract.id(), "fin_transfer_as_dao")
-            .args_json(FinTransferAsDaoArgs {
-                init_transfer,
-                storage_deposit_actions: Vec::new(),
-            })
+        let err = bridge_contract
+            .call_function(
+                "fin_transfer_as_dao",
+                FinTransferAsDaoArgs {
+                    init_transfer,
+                    storage_deposit_actions: Vec::new(),
+                },
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(dao_account.clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()
             .expect_err("chain mismatch must be rejected")
@@ -407,6 +497,7 @@ mod tests {
         build_artifacts: &BuildArtifacts,
     ) -> anyhow::Result<()> {
         let TestSetup {
+            node,
             bridge_contract,
             dao_account,
             ..
@@ -416,14 +507,18 @@ mod tests {
         let mut init_transfer = init_transfer_message(OmniAddress::Near(account_n(1)), 1000, 0);
         init_transfer.emitter_address = eth_eoa_address();
 
-        let err = dao_account
-            .call(bridge_contract.id(), "fin_transfer_as_dao")
-            .args_json(FinTransferAsDaoArgs {
-                init_transfer,
-                storage_deposit_actions: Vec::new(),
-            })
+        let err = bridge_contract
+            .call_function(
+                "fin_transfer_as_dao",
+                FinTransferAsDaoArgs {
+                    init_transfer,
+                    storage_deposit_actions: Vec::new(),
+                },
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(dao_account.clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()
             .expect_err("unknown emitter must be rejected")
@@ -435,7 +530,7 @@ mod tests {
         );
 
         assert!(
-            !is_transfer_finalised(&bridge_contract, 1).await?,
+            !is_transfer_finalised(&node, &bridge_contract, 1).await?,
             "failed finalization must not consume the transfer id"
         );
         Ok(())
@@ -447,6 +542,7 @@ mod tests {
         build_artifacts: &BuildArtifacts,
     ) -> anyhow::Result<()> {
         let TestSetup {
+            node,
             bridge_contract,
             dao_account,
             ..
@@ -456,14 +552,18 @@ mod tests {
         // storage deposit action for the recipient: must fail with the
         // dedicated error (short-circuit in process_fin_transfer_to_near),
         // not an out-of-bounds panic, and must not consume the transfer id.
-        let err = dao_account
-            .call(bridge_contract.id(), "fin_transfer_as_dao")
-            .args_json(FinTransferAsDaoArgs {
-                init_transfer: init_transfer_message(OmniAddress::Near(account_n(1)), 1000, 0),
-                storage_deposit_actions: Vec::new(),
-            })
+        let err = bridge_contract
+            .call_function(
+                "fin_transfer_as_dao",
+                FinTransferAsDaoArgs {
+                    init_transfer: init_transfer_message(OmniAddress::Near(account_n(1)), 1000, 0),
+                    storage_deposit_actions: Vec::new(),
+                },
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(dao_account.clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()
             .expect_err("missing recipient storage action must be rejected")
@@ -475,7 +575,7 @@ mod tests {
         );
 
         assert!(
-            !is_transfer_finalised(&bridge_contract, 1).await?,
+            !is_transfer_finalised(&node, &bridge_contract, 1).await?,
             "failed finalization must not consume the transfer id"
         );
         Ok(())
@@ -487,6 +587,7 @@ mod tests {
         build_artifacts: &BuildArtifacts,
     ) -> anyhow::Result<()> {
         let TestSetup {
+            node,
             token_contract,
             bridge_contract,
             dao_account,
@@ -495,32 +596,41 @@ mod tests {
         } = setup_contracts(build_artifacts).await?;
         let amount = 1000;
 
-        fund_bridge(&token_contract, bridge_contract.id(), amount).await?;
+        fund_bridge(&node, &token_contract, bridge_contract.account_id(), amount).await?;
 
         // 1) DAO finalizes without proof
-        dao_account
-            .call(bridge_contract.id(), "fin_transfer_as_dao")
-            .args_json(FinTransferAsDaoArgs {
-                init_transfer: init_transfer_message(OmniAddress::Near(account_n(1)), amount, 0),
-                storage_deposit_actions: vec![StorageDepositAction {
-                    token_id: token_contract.id().clone(),
-                    account_id: account_n(1),
-                    storage_deposit_amount: Some(NEP141_DEPOSIT.as_yoctonear()),
-                }],
-            })
+        bridge_contract
+            .call_function(
+                "fin_transfer_as_dao",
+                FinTransferAsDaoArgs {
+                    init_transfer: init_transfer_message(
+                        OmniAddress::Near(account_n(1)),
+                        amount,
+                        0,
+                    ),
+                    storage_deposit_actions: vec![StorageDepositAction {
+                        token_id: token_contract.account_id().clone(),
+                        account_id: account_n(1),
+                        storage_deposit_amount: Some(NEP141_DEPOSIT.as_yoctonear()),
+                    }],
+                },
+            )
+            .transaction()
             .deposit(NEP141_DEPOSIT.saturating_add(required_balance_for_fin_transfer))
             .max_gas()
-            .transact()
+            .with_signer(dao_account.clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()?;
 
         // 2) A proof for the same transfer id arrives later — must be rejected
         let err = fin_transfer_with_proof(
+            &node,
             &bridge_contract,
             &relayer_account,
             init_transfer_message(OmniAddress::Near(account_n(1)), amount, 0),
             vec![StorageDepositAction {
-                token_id: token_contract.id().clone(),
+                token_id: token_contract.account_id().clone(),
                 account_id: account_n(1),
                 storage_deposit_amount: None,
             }],
@@ -537,7 +647,10 @@ mod tests {
         );
 
         // Recipient was paid exactly once
-        assert_eq!(amount, ft_balance_of(&token_contract, &account_n(1)).await?);
+        assert_eq!(
+            amount,
+            ft_balance_of(&node, &token_contract, &account_n(1)).await?
+        );
         Ok(())
     }
 
@@ -547,6 +660,7 @@ mod tests {
         build_artifacts: &BuildArtifacts,
     ) -> anyhow::Result<()> {
         let TestSetup {
+            node,
             token_contract,
             bridge_contract,
             dao_account,
@@ -555,15 +669,16 @@ mod tests {
         } = setup_contracts(build_artifacts).await?;
         let amount = 1000;
 
-        fund_bridge(&token_contract, bridge_contract.id(), amount).await?;
+        fund_bridge(&node, &token_contract, bridge_contract.account_id(), amount).await?;
 
         // 1) Normal proof-based finalization
         fin_transfer_with_proof(
+            &node,
             &bridge_contract,
             &relayer_account,
             init_transfer_message(OmniAddress::Near(account_n(1)), amount, 0),
             vec![StorageDepositAction {
-                token_id: token_contract.id().clone(),
+                token_id: token_contract.account_id().clone(),
                 account_id: account_n(1),
                 storage_deposit_amount: Some(NEP141_DEPOSIT.as_yoctonear()),
             }],
@@ -574,19 +689,27 @@ mod tests {
         .expect("proof-based finalization must succeed");
 
         // 2) DAO tries to finalize the same transfer id — must be rejected
-        let err = dao_account
-            .call(bridge_contract.id(), "fin_transfer_as_dao")
-            .args_json(FinTransferAsDaoArgs {
-                init_transfer: init_transfer_message(OmniAddress::Near(account_n(1)), amount, 0),
-                storage_deposit_actions: vec![StorageDepositAction {
-                    token_id: token_contract.id().clone(),
-                    account_id: account_n(1),
-                    storage_deposit_amount: None,
-                }],
-            })
+        let err = bridge_contract
+            .call_function(
+                "fin_transfer_as_dao",
+                FinTransferAsDaoArgs {
+                    init_transfer: init_transfer_message(
+                        OmniAddress::Near(account_n(1)),
+                        amount,
+                        0,
+                    ),
+                    storage_deposit_actions: vec![StorageDepositAction {
+                        token_id: token_contract.account_id().clone(),
+                        account_id: account_n(1),
+                        storage_deposit_amount: None,
+                    }],
+                },
+            )
+            .transaction()
             .deposit(required_balance_for_fin_transfer)
             .max_gas()
-            .transact()
+            .with_signer(dao_account.clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()
             .expect_err("DAO replay must be rejected")
@@ -597,7 +720,10 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        assert_eq!(amount, ft_balance_of(&token_contract, &account_n(1)).await?);
+        assert_eq!(
+            amount,
+            ft_balance_of(&node, &token_contract, &account_n(1)).await?
+        );
         Ok(())
     }
 }

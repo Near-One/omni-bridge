@@ -7,9 +7,16 @@ mod integration_tests {
     use eth2_utility::types::InitInput;
     use eth_types::eth2::{ExtendedBeaconBlockHeader, SyncCommittee};
     use eth_types::{Address, Bloom, H256, H64, U256};
-    use near_sdk::{Gas, NearToken};
-    use near_workspaces::operations::Function;
-    use near_workspaces::{Account, Contract};
+    use std::sync::Arc;
+
+    use near_api::{
+        types::transaction::actions::{Action, FunctionCallAction},
+        Contract, NetworkConfig, Signer, Transaction,
+    };
+    use near_sandbox::{
+        config::DEFAULT_GENESIS_ACCOUNT_PRIVATE_KEY, GenesisAccount, Sandbox, SandboxConfig,
+    };
+    use near_sdk::{AccountId, Gas, NearToken};
     use serde::{Deserialize, Serialize};
 
     const WASM_FILEPATH: &str = "../target/near/eth2_client/eth2_client.wasm";
@@ -79,47 +86,75 @@ mod integration_tests {
         }
     }
 
+    struct TestEnv {
+        // The node stops when this is dropped.
+        _sandbox: Sandbox,
+        network: NetworkConfig,
+        // All sandbox accounts have the same key, so they share one signer.
+        signer: Arc<Signer>,
+        contract: Contract,
+        alice: AccountId,
+    }
+
     async fn initialize_client<U: BorshSerialize>(
         init_input: U,
         file_path: &str,
-    ) -> anyhow::Result<(Account, Contract)> {
-        let worker = near_workspaces::sandbox().await?;
-        let wasm = std::fs::read(file_path)?;
-        let contract = worker.dev_deploy(&wasm).await?;
-        let owner = worker.root_account()?;
-        let alice = owner
-            .create_subaccount("alice")
-            .initial_balance(NearToken::from_near(30))
-            .transact()
+    ) -> anyhow::Result<TestEnv> {
+        let mut config = SandboxConfig::default();
+        for (id, balance) in [("eth2-client", 100), ("alice", 30)] {
+            config.additional_accounts.push(GenesisAccount {
+                balance: NearToken::from_near(balance),
+                ..GenesisAccount::default_with_name(id.parse()?)
+            });
+        }
+        let sandbox = Sandbox::start_sandbox_with_config(config).await?;
+        let network = NetworkConfig::from_rpc_url("sandbox", sandbox.rpc_addr.parse()?);
+        let signer = Signer::from_secret_key(DEFAULT_GENESIS_ACCOUNT_PRIVATE_KEY.parse()?)?;
+
+        let contract = Contract("eth2-client".parse()?);
+        let alice: AccountId = "alice".parse()?;
+
+        Contract::deploy(contract.account_id().clone())
+            .use_code(std::fs::read(file_path)?)
+            .without_init_call()
+            .with_signer(signer.clone())
+            .send_to(&network)
             .await?
             .into_result()?;
-        let _ = contract
-            .call("init")
-            .args_borsh(init_input)
-            .transact()
-            .await?;
+        contract
+            .call_function_borsh("init", init_input)
+            .transaction()
+            .with_signer(contract.account_id().clone(), signer.clone())
+            .send_to(&network)
+            .await?
+            .into_result()?;
 
         // Grant alice the bypass roles so she passes the trusted_relayer guard
         // on submit methods. The contract is super admin (set during init), so
         // it can grant roles.
-        let _ = contract
-            .call("acl_grant_role")
-            .args_json(serde_json::json!({
-                "role": "UnrestrictedSubmitLightClientUpdate",
-                "account_id": alice.id().to_string(),
-            }))
-            .transact()
-            .await?;
-        let _ = contract
-            .call("acl_grant_role")
-            .args_json(serde_json::json!({
-                "role": "UnrestrictedSubmitExecutionHeader",
-                "account_id": alice.id().to_string(),
-            }))
-            .transact()
-            .await?;
+        for role in [
+            "UnrestrictedSubmitLightClientUpdate",
+            "UnrestrictedSubmitExecutionHeader",
+        ] {
+            contract
+                .call_function(
+                    "acl_grant_role",
+                    serde_json::json!({ "role": role, "account_id": alice }),
+                )
+                .transaction()
+                .with_signer(contract.account_id().clone(), signer.clone())
+                .send_to(&network)
+                .await?
+                .into_result()?;
+        }
 
-        Ok((alice, contract))
+        Ok(TestEnv {
+            _sandbox: sandbox,
+            network,
+            signer,
+            contract,
+            alice,
+        })
     }
 
     #[tokio::test]
@@ -132,7 +167,7 @@ mod integration_tests {
             trusted_signer: None,
         }));
 
-        let (alice, contract) = initialize_client(init_input, WASM_FILEPATH).await?;
+        let env = initialize_client(init_input, WASM_FILEPATH).await?;
         // pick first 32 blocks from our window
         let slice = &headers[0][1..33];
         let last = slice.last().unwrap().calculate_hash();
@@ -141,35 +176,43 @@ mod integration_tests {
         update.finalized_header.execution_block_hash = last;
 
         // Submit the light‐client update
-        let outcome = alice
-            .call(contract.id(), "submit_beacon_chain_light_client_update")
-            .args_borsh(update)
+        env.contract
+            .call_function_borsh("submit_beacon_chain_light_client_update", update)
+            .transaction()
             .gas(Gas::from_tgas(300))
-            .transact()
-            .await?;
-        assert!(outcome.is_success(), "update failed");
+            .with_signer(env.alice.clone(), env.signer.clone())
+            .send_to(&env.network)
+            .await?
+            .assert_success();
 
         // Submit execution headers in reverse order
         for chunk in slice.iter().rev().collect::<Vec<_>>().chunks(50) {
-            let mut tx = alice.batch(contract.id());
+            let mut actions = vec![];
             for h in chunk {
-                tx = tx.call(
-                    Function::new("submit_execution_header")
-                        .args(borsh::to_vec(h)?)
-                        .gas(Gas::from_tgas(6)),
-                );
+                actions.push(Action::FunctionCall(Box::new(FunctionCallAction {
+                    method_name: "submit_execution_header".to_string(),
+                    args: borsh::to_vec(h)?,
+                    gas: Gas::from_tgas(6),
+                    deposit: NearToken::from_yoctonear(0),
+                })));
             }
-            let result = tx.transact().await?;
-            assert!(result.is_success());
+            Transaction::construct(env.alice.clone(), env.contract.account_id().clone())
+                .add_actions(actions)
+                .with_signer(env.signer.clone())
+                .send_to(&env.network)
+                .await?
+                .assert_success();
         }
 
         // Verify that each block’s hash is stored
         for h in slice {
-            let result: Option<H256> = contract
-                .view("block_hash_safe")
-                .args_borsh(h.number)
+            let result: Option<H256> = env
+                .contract
+                .call_function_borsh("block_hash_safe", h.number)
+                .read_only_borsh()
+                .fetch_from(&env.network)
                 .await?
-                .borsh()?;
+                .data;
             assert!(result.is_some(), "block {} missing", h.number);
         }
 
