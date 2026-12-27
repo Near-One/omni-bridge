@@ -4,6 +4,7 @@ mod common;
 #[cfg(feature = "bitcoin")]
 mod test_basics {
     use crate::common::TestEnv;
+    use base64::{engine::general_purpose::STANDARD, Engine};
     use btc_types::contract_args::{
         InitArgs, ProofArgs, ProofArgsV2, TxInclusionInfo, TxInclusionProof,
     };
@@ -202,17 +203,21 @@ mod test_basics {
         result
     }
 
-    /// Initializes a sandbox contract from the wasm of `btc-client.bridge.near`
-    /// (0.5.1, V3 state layout, code hash `D33CUc5cPxYyfNbv1yXyEcKhDsvwCusqAjADvGJ9tPUg`),
-    /// upgrades it to the locally built wasm and verifies that `migrate` keeps the
-    /// state intact. Replace the file when a new version is deployed to mainnet.
+    /// Initializes a sandbox contract from the wasm currently deployed on
+    /// mainnet (`btc-client.bridge.near`, V3 state layout), upgrades it to the
+    /// locally built wasm and verifies that `migrate` keeps the state intact.
     #[tokio::test]
     async fn test_migration_from_mainnet_wasm() -> Result<(), Box<dyn std::error::Error>> {
-        let old_wasm = std::fs::read("./tests/data/btc_client-0_5_1.wasm")?;
+        let mainnet_code = Contract("btc-client.bridge.near".parse()?)
+            .wasm()
+            .fetch_from_mainnet()
+            .await?
+            .data;
+        let old_wasm = STANDARD.decode(mainnet_code.code_base64)?;
 
         let env = TestEnv::deploy(old_wasm).await?;
 
-        // The old wasm still takes the pre-bootstrap `InitArgs` layout.
+        // The mainnet wasm still takes the pre-bootstrap `InitArgs` layout.
         let submit_blocks = make_init_submit_blocks();
         env.contract
             .call_function(

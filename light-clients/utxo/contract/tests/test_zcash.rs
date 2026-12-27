@@ -4,6 +4,7 @@ mod common;
 #[cfg(feature = "zcash")]
 mod test_zcash {
     use crate::common::TestEnv;
+    use base64::{engine::general_purpose::STANDARD, Engine};
     use btc_types::contract_args::InitArgs;
     use btc_types::header::{ExtendedHeader, Header};
     use near_api::{types::transaction::result::TransactionResult, Contract};
@@ -149,16 +150,20 @@ mod test_zcash {
         serde_json::from_reader(reader).expect("Unable to parse JSON")
     }
 
-    /// Initializes a sandbox contract from the wasm of `zcash-client.bridge.near`
-    /// (0.6.1, code hash `6kwZQAJ2fHi23MCJN9CYrNu3YxgcRUqDZjNo1LN3U2av`).
-    /// Replace the file when a new version is deployed to mainnet.
+    /// Initializes a sandbox contract from the wasm currently deployed on
+    /// mainnet (`zcash-client.bridge.near`)
     #[tokio::test]
     async fn test_migration_from_mainnet_wasm() -> Result<(), Box<dyn std::error::Error>> {
-        let old_wasm = std::fs::read("./tests/data/zcash_client-0_6_1.wasm")?;
+        let mainnet_code = Contract("zcash-client.bridge.near".parse()?)
+            .wasm()
+            .fetch_from_mainnet()
+            .await?
+            .data;
+        let old_wasm = STANDARD.decode(mainnet_code.code_base64)?;
 
         let env = TestEnv::deploy(old_wasm).await?;
 
-        // The old wasm takes `genesis_block` in `InitArgs` and bootstraps separately.
+        // The mainnet wasm (0.6.1) takes `genesis_block` in `InitArgs` and bootstraps separately.
         let initial_blocks = read_zcash_blocks();
         env.contract
             .call_function(
