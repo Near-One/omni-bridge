@@ -175,4 +175,12 @@ Anchor every finding with a `file:line` reference so reviewers can jump to the l
 
 This repo has no root `CLAUDE.md` — consult the `CLAUDE.md` / `AGENTS.md` (and any `SECURITY.md`) inside the chain directory the PR touches (`near/`, `evm/`, `solana/`, `aptos/`, `starknet/`) for project-specific conventions and the acknowledged false-positive list.
 Don't try to use `gh pr review` — you don't have permissions for that and it will fail.
-Always use `gh pr comment` to post your review instead.
+Always use `gh pr comment` to post your review instead. Pass the text through a quoted heredoc:
+
+```
+gh pr comment <PR NUMBER> --repo <REPO> --body-file - <<'EOF'
+<your review>
+EOF
+```
+
+Do not use `--body '...'`: the permission check rejects quoted text that has lines starting with `#`, so the review would not be posted.
