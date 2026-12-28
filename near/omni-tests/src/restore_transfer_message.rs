@@ -43,29 +43,37 @@ mod tests {
         });
 
         env.bridge_contract
-            .call("restore_transfer_message")
-            .args_json(&args)
+            .call_function("restore_transfer_message", &args)
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(
+                env.bridge_contract.account_id().clone(),
+                env.node.signer.clone(),
+            )
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         let stored: Value = env
             .bridge_contract
-            .view("get_transfer_message_storage")
-            .args_json(json!({
-                "transfer_id": TransferId {
-                    origin_chain: ChainKind::Near,
-                    origin_nonce: 1,
-                }
-            }))
+            .call_function(
+                "get_transfer_message_storage",
+                json!({
+                    "transfer_id": TransferId {
+                        origin_chain: ChainKind::Near,
+                        origin_nonce: 1,
+                    }
+                }),
+            )
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(
             stored,
             json!({
                 "message": transfer_message,
-                "owner": env.bridge_contract.id(),
+                "owner": env.bridge_contract.account_id(),
             }),
             "The restored message should be stored as it was passed, owned by the DAO"
         );
@@ -73,11 +81,17 @@ mod tests {
         // A message that is already in the storage can't be overwritten.
         let duplicate_result = env
             .bridge_contract
-            .call("restore_transfer_message")
-            .args_json(&args)
+            .call_function("restore_transfer_message", &args)
+            .transaction()
             .max_gas()
-            .transact()
-            .await?;
+            .with_signer(
+                env.bridge_contract.account_id().clone(),
+                env.node.signer.clone(),
+            )
+            .send_to(&env.node.network)
+            .await?
+            .into_full()
+            .unwrap();
         assert!(
             format!("{:?}", duplicate_result.failures()).contains("ERR_KEY_EXISTS"),
             "Restoring an existing transfer message should fail: {:?}",

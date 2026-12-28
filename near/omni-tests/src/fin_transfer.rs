@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use near_api::{Contract, NearToken, Tokens};
     use near_sdk::{
         borsh,
         json_types::U128,
@@ -7,7 +8,6 @@ mod tests {
         serde_json::{self, json},
         AccountId,
     };
-    use near_workspaces::{network::Sandbox, types::NearToken, Contract, Worker};
     use omni_types::{
         locker_args::{FinTransferArgs, StorageDepositAction},
         prover_result::{InitTransferMessage, ProverResult},
@@ -17,7 +17,7 @@ mod tests {
     use rstest::rstest;
 
     use crate::{
-        environment::TestEnvBuilder,
+        environment::{Node, TestEnvBuilder},
         helpers::tests::{
             account_n, base_eoa_address, build_artifacts, eth_eoa_address, eth_factory_address,
             eth_token_address, relayer_account_id, BuildArtifacts, NEP141_DEPOSIT,
@@ -43,11 +43,11 @@ mod tests {
     }
 
     struct TestSetup {
-        worker: Worker<Sandbox>,
+        node: Node,
         token_contract: Contract,
         locker_contract: Contract,
         token_receiver_contract: Contract,
-        relayer_account: near_workspaces::Account,
+        relayer_account: AccountId,
         required_balance_for_fin_transfer: NearToken,
     }
 
@@ -82,12 +82,14 @@ mod tests {
 
         let required_balance_for_fin_transfer: NearToken = env_builder
             .bridge_contract
-            .view("required_balance_for_fin_transfer")
+            .call_function("required_balance_for_fin_transfer", ())
+            .read_only()
+            .fetch_from(&env_builder.node.network)
             .await?
-            .json()?;
+            .data;
 
         Ok(TestSetup {
-            worker: env_builder.worker,
+            node: env_builder.node,
             token_contract: env_builder.token.contract,
             locker_contract: env_builder.bridge_contract,
             token_receiver_contract,
@@ -192,6 +194,7 @@ mod tests {
         build_artifacts: &BuildArtifacts,
     ) -> anyhow::Result<()> {
         let TestSetup {
+            node,
             token_contract,
             locker_contract,
             relayer_account,
@@ -202,14 +205,18 @@ mod tests {
 
         if !is_deployed_token {
             token_contract
-                .call("ft_transfer")
-                .args_json(json!({
-                    "receiver_id": locker_contract.id(),
-                    "amount": U128(amount),
-                }))
+                .call_function(
+                    "ft_transfer",
+                    json!({
+                        "receiver_id": locker_contract.account_id(),
+                        "amount": U128(amount),
+                    }),
+                )
+                .transaction()
                 .deposit(NearToken::from_yoctonear(1))
                 .max_gas()
-                .transact()
+                .with_signer(token_contract.account_id().clone(), node.signer.clone())
+                .send_to(&node.network)
                 .await?
                 .into_result()?;
         }
@@ -217,7 +224,7 @@ mod tests {
         let recipient = if msg.is_empty() {
             account_n(1)
         } else {
-            let receiver_contract = token_receiver_contract.id().clone();
+            let receiver_contract = token_receiver_contract.account_id().clone();
             storage_deposit_accounts.insert(0, (receiver_contract.clone(), true));
             receiver_contract
         };
@@ -229,83 +236,104 @@ mod tests {
         let storage_deposit_actions = storage_deposit_accounts
             .iter()
             .map(|(account_id, is_deposit_needed)| StorageDepositAction {
-                token_id: token_contract.id().clone(),
+                token_id: token_contract.account_id().clone(),
                 account_id: account_id.clone(),
                 storage_deposit_amount: is_deposit_needed.then(|| NEP141_DEPOSIT.as_yoctonear()),
             })
             .collect();
 
         // Fin transfer
-        relayer_account
-            .call(locker_contract.id(), "fin_transfer")
-            .args_borsh(FinTransferArgs {
-                chain_kind: omni_types::ChainKind::Eth,
-                storage_deposit_actions,
-                prover_args: borsh::to_vec(&ProverResult::InitTransfer(InitTransferMessage {
-                    origin_nonce: 1,
-                    token: eth_token_address(),
-                    recipient: OmniAddress::Near(recipient.clone()),
-                    amount: U128(amount),
-                    fee: Fee {
-                        fee: U128(fee),
-                        native_fee: U128(0),
-                    },
-                    sender: eth_eoa_address(),
-                    msg,
-                    emitter_address: eth_factory_address(),
-                }))
-                .unwrap(),
-            })
+        locker_contract
+            .call_function_borsh(
+                "fin_transfer",
+                FinTransferArgs {
+                    chain_kind: omni_types::ChainKind::Eth,
+                    storage_deposit_actions,
+                    prover_args: borsh::to_vec(&ProverResult::InitTransfer(InitTransferMessage {
+                        origin_nonce: 1,
+                        token: eth_token_address(),
+                        recipient: OmniAddress::Near(recipient.clone()),
+                        amount: U128(amount),
+                        fee: Fee {
+                            fee: U128(fee),
+                            native_fee: U128(0),
+                        },
+                        sender: eth_eoa_address(),
+                        msg,
+                        emitter_address: eth_factory_address(),
+                    }))
+                    .unwrap(),
+                },
+            )
+            .transaction()
             .deposit(required_deposit_for_fin_transfer)
             .max_gas()
-            .transact()
+            .with_signer(relayer_account.clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()?;
 
         // Check balances
         let recipient_balance: U128 = token_contract
-            .view("ft_balance_of")
-            .args_json(json!({
-                "account_id": recipient,
-            }))
+            .call_function(
+                "ft_balance_of",
+                json!({
+                    "account_id": recipient,
+                }),
+            )
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(expected_recipient_balance, recipient_balance.0);
 
         let relayer_balance: U128 = token_contract
-            .view("ft_balance_of")
-            .args_json(json!({
-                "account_id": relayer_account_id(),
-            }))
+            .call_function(
+                "ft_balance_of",
+                json!({
+                    "account_id": relayer_account_id(),
+                }),
+            )
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(expected_relayer_balance, relayer_balance.0);
 
         let locker_balance: U128 = token_contract
-            .view("ft_balance_of")
-            .args_json(json!({
-                "account_id": locker_contract.id()
-            }))
+            .call_function(
+                "ft_balance_of",
+                json!({
+                    "account_id": locker_contract.account_id()
+                }),
+            )
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(expected_locker_balance, locker_balance.0);
 
         Ok(())
     }
 
     async fn get_locked_tokens(
+        node: &Node,
         locker_contract: &Contract,
         chain_kind: ChainKind,
         token_id: &AccountId,
     ) -> anyhow::Result<U128> {
         let locked_tokens: Option<U128> = locker_contract
-            .view("get_locked_tokens")
-            .args_json(json!({
-                "chain_kind": chain_kind,
-                "token_id": token_id,
-            }))
+            .call_function(
+                "get_locked_tokens",
+                json!({
+                    "chain_kind": chain_kind,
+                    "token_id": token_id,
+                }),
+            )
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
+            .data;
 
         Ok(locked_tokens.unwrap_or(U128(0)))
     }
@@ -316,6 +344,7 @@ mod tests {
         build_artifacts: &BuildArtifacts,
     ) -> anyhow::Result<()> {
         let TestSetup {
+            node,
             token_contract,
             locker_contract,
             relayer_account,
@@ -324,26 +353,36 @@ mod tests {
         } = setup_contracts(false, true, build_artifacts).await?;
 
         let required_balance_for_account: NearToken = locker_contract
-            .view("required_balance_for_account")
+            .call_function("required_balance_for_account", ())
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
+            .data;
         let required_balance_for_init_transfer: NearToken = locker_contract
-            .view("required_balance_for_init_transfer")
-            .args_json(json!({
-                "msg": None::<String>,
-            }))
+            .call_function(
+                "required_balance_for_init_transfer",
+                json!({
+                    "msg": None::<String>,
+                }),
+            )
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
-        relayer_account
-            .call(locker_contract.id(), "storage_deposit")
-            .args_json(json!({
-                "account_id": relayer_account.id(),
-            }))
+            .data;
+        locker_contract
+            .call_function(
+                "storage_deposit",
+                json!({
+                    "account_id": relayer_account,
+                }),
+            )
+            .transaction()
             .deposit(
                 required_balance_for_account.saturating_add(required_balance_for_init_transfer),
             )
             .max_gas()
-            .transact()
+            .with_signer(relayer_account.clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()?;
 
@@ -351,36 +390,50 @@ mod tests {
         let destination_chain = recipient.get_chain();
         let amount = 1_000;
 
-        let locked_before =
-            get_locked_tokens(&locker_contract, destination_chain, token_contract.id()).await?;
+        let locked_before = get_locked_tokens(
+            &node,
+            &locker_contract,
+            destination_chain,
+            token_contract.account_id(),
+        )
+        .await?;
 
-        relayer_account
-            .call(locker_contract.id(), "fin_transfer")
-            .args_borsh(FinTransferArgs {
-                chain_kind: ChainKind::Eth,
-                storage_deposit_actions: Vec::new(),
-                prover_args: borsh::to_vec(&ProverResult::InitTransfer(InitTransferMessage {
-                    origin_nonce: 1,
-                    token: eth_token_address(),
-                    recipient: recipient.clone(),
-                    amount: U128(amount),
-                    fee: Fee {
-                        fee: U128(0),
-                        native_fee: U128(0),
-                    },
-                    sender: eth_eoa_address(),
-                    msg: String::new(),
-                    emitter_address: eth_factory_address(),
-                }))?,
-            })
+        locker_contract
+            .call_function_borsh(
+                "fin_transfer",
+                FinTransferArgs {
+                    chain_kind: ChainKind::Eth,
+                    storage_deposit_actions: Vec::new(),
+                    prover_args: borsh::to_vec(&ProverResult::InitTransfer(InitTransferMessage {
+                        origin_nonce: 1,
+                        token: eth_token_address(),
+                        recipient: recipient.clone(),
+                        amount: U128(amount),
+                        fee: Fee {
+                            fee: U128(0),
+                            native_fee: U128(0),
+                        },
+                        sender: eth_eoa_address(),
+                        msg: String::new(),
+                        emitter_address: eth_factory_address(),
+                    }))?,
+                },
+            )
+            .transaction()
             .deposit(required_balance_for_fin_transfer)
             .max_gas()
-            .transact()
+            .with_signer(relayer_account.clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()?;
 
-        let locked_after =
-            get_locked_tokens(&locker_contract, destination_chain, token_contract.id()).await?;
+        let locked_after = get_locked_tokens(
+            &node,
+            &locker_contract,
+            destination_chain,
+            token_contract.account_id(),
+        )
+        .await?;
 
         assert_eq!(locked_after.0, locked_before.0 + amount);
 
@@ -396,7 +449,7 @@ mod tests {
         #[case] near_amount: u128,
     ) -> anyhow::Result<()> {
         let TestSetup {
-            worker,
+            node,
             token_contract,
             locker_contract,
             relayer_account,
@@ -408,32 +461,41 @@ mod tests {
         let wnear_amount = NearToken::from_near(near_amount);
 
         // top up wNEAR contract with NEAR
-        assert!(worker
-            .root_account()?
-            .transfer_near(token_contract.id(), wnear_amount)
+        let funder = node
+            .create_account_with_balance(
+                "funder".parse().unwrap(),
+                wnear_amount.saturating_add(NearToken::from_near(1)),
+            )
+            .await?;
+        Tokens::account(funder)
+            .send_to(token_contract.account_id().clone())
+            .near(wnear_amount)
+            .with_signer(node.signer.clone())
+            .send_to(&node.network)
             .await?
-            .is_success());
+            .into_result()?;
 
         token_contract
-            .call("ft_transfer")
-            .args_json(json!({
-                "receiver_id": locker_contract.id(),
-                "amount": U128(wnear_amount.as_yoctonear()*2),
-            }))
+            .call_function(
+                "ft_transfer",
+                json!({
+                    "receiver_id": locker_contract.account_id(),
+                    "amount": U128(wnear_amount.as_yoctonear()*2),
+                }),
+            )
+            .transaction()
             .deposit(NearToken::from_yoctonear(1))
             .max_gas()
-            .transact()
+            .with_signer(token_contract.account_id().clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()?;
 
-        let recipient_account = worker
-            .create_tla(account_n(1), worker.generate_dev_account_credentials().1)
-            .await?
-            .into_result()?;
+        let recipient_account = node.create_account(account_n(1)).await?;
 
         let storage_deposit_actions = vec![StorageDepositAction {
-            token_id: token_contract.id().clone(),
-            account_id: recipient_account.id().clone(),
+            token_id: token_contract.account_id().clone(),
+            account_id: recipient_account.clone(),
             storage_deposit_amount: Some(NEP141_DEPOSIT.as_yoctonear()),
         }];
 
@@ -442,36 +504,39 @@ mod tests {
             .saturating_add(required_balance_for_fin_transfer);
 
         // Try to finalize a large NEAR withdrawal
-        let result = relayer_account
-            .call(locker_contract.id(), "fin_transfer")
-            .args_borsh(FinTransferArgs {
-                chain_kind: omni_types::ChainKind::Eth,
-                storage_deposit_actions,
-                prover_args: borsh::to_vec(&ProverResult::InitTransfer(InitTransferMessage {
-                    origin_nonce: 1,
-                    token: eth_token_address(),
-                    recipient: OmniAddress::Near(recipient_account.id().clone()),
-                    amount: U128(wnear_amount.as_yoctonear()),
-                    fee: Fee {
-                        fee: U128(0),
-                        native_fee: U128(0),
-                    },
-                    sender: eth_eoa_address(),
-                    msg: String::default(),
-                    emitter_address: eth_factory_address(),
-                }))
-                .unwrap(),
-            })
+        let result = locker_contract
+            .call_function_borsh(
+                "fin_transfer",
+                FinTransferArgs {
+                    chain_kind: omni_types::ChainKind::Eth,
+                    storage_deposit_actions,
+                    prover_args: borsh::to_vec(&ProverResult::InitTransfer(InitTransferMessage {
+                        origin_nonce: 1,
+                        token: eth_token_address(),
+                        recipient: OmniAddress::Near(recipient_account.clone()),
+                        amount: U128(wnear_amount.as_yoctonear()),
+                        fee: Fee {
+                            fee: U128(0),
+                            native_fee: U128(0),
+                        },
+                        sender: eth_eoa_address(),
+                        msg: String::default(),
+                        emitter_address: eth_factory_address(),
+                    }))
+                    .unwrap(),
+                },
+            )
+            .transaction()
             .deposit(required_deposit_for_fin_transfer)
             .max_gas()
-            .transact()
+            .with_signer(relayer_account.clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?;
 
         assert!(result.is_success(), "Fin transfer failed {result:?}");
 
         // Check that the NEAR balance of the recipient is greater or equal to 1000 NEAR
-        let recipient_balance: NearToken =
-            worker.view_account(recipient_account.id()).await?.balance;
+        let recipient_balance: NearToken = node.balance(&recipient_account).await?;
         assert!(
             recipient_balance >= wnear_amount,
             "Recipient balance is {recipient_balance} while it should be at least {wnear_amount}"
@@ -609,7 +674,7 @@ mod tests {
         build_artifacts: &BuildArtifacts,
     ) -> anyhow::Result<()> {
         let TestSetup {
-            worker,
+            node,
             token_contract,
             locker_contract,
             required_balance_for_fin_transfer,
@@ -618,69 +683,75 @@ mod tests {
 
         // Fund the locker with tokens so the call would succeed if authorization passed
         token_contract
-            .call("ft_transfer")
-            .args_json(json!({
-                "receiver_id": locker_contract.id(),
-                "amount": U128(1000),
-            }))
+            .call_function(
+                "ft_transfer",
+                json!({
+                    "receiver_id": locker_contract.account_id(),
+                    "amount": U128(1000),
+                }),
+            )
+            .transaction()
             .deposit(NearToken::from_yoctonear(1))
             .max_gas()
-            .transact()
+            .with_signer(token_contract.account_id().clone(), node.signer.clone())
+            .send_to(&node.network)
             .await?
             .into_result()?;
 
         // Create a random account that has no roles
-        let random_account = worker
-            .create_tla(
-                "random-user".parse().unwrap(),
-                worker.generate_dev_account_credentials().1,
-            )
-            .await?
-            .unwrap();
+        let random_account = node.create_account("random-user".parse().unwrap()).await?;
 
         // Verify this account is not a trusted relayer
         let is_trusted: bool = locker_contract
-            .view("is_trusted_relayer")
-            .args_json(json!({"account_id": random_account.id()}))
+            .call_function("is_trusted_relayer", json!({"account_id": random_account}))
+            .read_only()
+            .fetch_from(&node.network)
             .await?
-            .json()?;
+            .data;
         assert!(
             !is_trusted,
             "random account should not be a trusted relayer"
         );
 
         // Attempt to call fin_transfer from the random account
-        let result = random_account
-            .call(locker_contract.id(), "fin_transfer")
-            .args_borsh(FinTransferArgs {
-                chain_kind: ChainKind::Eth,
-                storage_deposit_actions: vec![StorageDepositAction {
-                    token_id: token_contract.id().clone(),
-                    account_id: account_n(1),
-                    storage_deposit_amount: Some(NEP141_DEPOSIT.as_yoctonear()),
-                }],
-                prover_args: borsh::to_vec(&ProverResult::InitTransfer(InitTransferMessage {
-                    origin_nonce: 1,
-                    token: eth_token_address(),
-                    recipient: OmniAddress::Near(account_n(1)),
-                    amount: U128(1000),
-                    fee: Fee {
-                        fee: U128(0),
-                        native_fee: U128(0),
-                    },
-                    sender: eth_eoa_address(),
-                    msg: String::new(),
-                    emitter_address: eth_factory_address(),
-                }))?,
-            })
+        let err = locker_contract
+            .call_function_borsh(
+                "fin_transfer",
+                FinTransferArgs {
+                    chain_kind: ChainKind::Eth,
+                    storage_deposit_actions: vec![StorageDepositAction {
+                        token_id: token_contract.account_id().clone(),
+                        account_id: account_n(1),
+                        storage_deposit_amount: Some(NEP141_DEPOSIT.as_yoctonear()),
+                    }],
+                    prover_args: borsh::to_vec(&ProverResult::InitTransfer(InitTransferMessage {
+                        origin_nonce: 1,
+                        token: eth_token_address(),
+                        recipient: OmniAddress::Near(account_n(1)),
+                        amount: U128(1000),
+                        fee: Fee {
+                            fee: U128(0),
+                            native_fee: U128(0),
+                        },
+                        sender: eth_eoa_address(),
+                        msg: String::new(),
+                        emitter_address: eth_factory_address(),
+                    }))?,
+                },
+            )
+            .transaction()
             .deposit(NEP141_DEPOSIT.saturating_add(required_balance_for_fin_transfer))
             .max_gas()
-            .transact()
-            .await?;
+            .with_signer(random_account.clone(), node.signer.clone())
+            .send_to(&node.network)
+            .await?
+            .into_result()
+            .expect_err("Unprivileged account should not be able to call fin_transfer")
+            .to_string();
 
         assert!(
-            result.into_result().is_err(),
-            "Unprivileged account should not be able to call fin_transfer"
+            err.contains("Relayer is not active"),
+            "unexpected error: {err}"
         );
 
         Ok(())

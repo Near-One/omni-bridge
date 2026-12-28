@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
+    use near_api::{types::transaction::result::TransactionResult, NearGas};
     use near_sdk::serde_json::{json, Value};
-    use near_workspaces::types::Gas;
     use omni_types::ChainKind;
     use rstest::rstest;
 
@@ -22,27 +22,34 @@ mod tests {
     async fn call_rbf_increase_gas_fee(
         env: &TestEnvBuilderWithToken,
         chain_specific_data: &Option<Value>,
-    ) -> anyhow::Result<near_workspaces::result::ExecutionFinalResult> {
-        call_rbf_increase_gas_fee_with_gas(env, chain_specific_data, Gas::from_tgas(300)).await
+    ) -> anyhow::Result<TransactionResult> {
+        call_rbf_increase_gas_fee_with_gas(env, chain_specific_data, NearGas::from_tgas(300)).await
     }
 
     async fn call_rbf_increase_gas_fee_with_gas(
         env: &TestEnvBuilderWithToken,
         chain_specific_data: &Option<Value>,
-        gas: Gas,
-    ) -> anyhow::Result<near_workspaces::result::ExecutionFinalResult> {
+        gas: NearGas,
+    ) -> anyhow::Result<TransactionResult> {
         // The bridge account is the DAO in the test environment.
         Ok(env
             .bridge_contract
-            .call("rbf_increase_gas_fee")
-            .args_json(json!({
-                "chain_kind": ChainKind::Btc,
-                "original_btc_pending_verify_id": ORIGINAL_BTC_PENDING_VERIFY_ID,
-                "output": rbf_output(),
-                "chain_specific_data": chain_specific_data,
-            }))
+            .call_function(
+                "rbf_increase_gas_fee",
+                json!({
+                    "chain_kind": ChainKind::Btc,
+                    "original_btc_pending_verify_id": ORIGINAL_BTC_PENDING_VERIFY_ID,
+                    "output": rbf_output(),
+                    "chain_specific_data": chain_specific_data,
+                }),
+            )
+            .transaction()
             .gas(gas)
-            .transact()
+            .with_signer(
+                env.bridge_contract.account_id().clone(),
+                env.node.signer.clone(),
+            )
+            .send_to(&env.node.network)
             .await?)
     }
 
@@ -70,9 +77,11 @@ mod tests {
             .utxo_connector
             .as_ref()
             .unwrap()
-            .view("get_last_withdraw_rbf_args")
+            .call_function("get_last_withdraw_rbf_args", ())
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
 
         assert_eq!(
             forwarded,
@@ -87,28 +96,42 @@ mod tests {
     }
 
     #[rstest]
-    #[case::missing_expiry_height(json!({ "orchard_bundle_bytes": "CgsMDQ==" }))]
-    #[case::bundle_not_base64(json!({ "orchard_bundle_bytes": "not base64!", "expiry_height": 1 }))]
+    #[case::missing_expiry_height(
+        json!({ "orchard_bundle_bytes": "CgsMDQ==" }),
+        "missing field `expiry_height`"
+    )]
+    #[case::bundle_not_base64(
+        json!({ "orchard_bundle_bytes": "not base64!", "expiry_height": 1 }),
+        "Invalid symbol"
+    )]
     #[tokio::test]
     async fn rbf_increase_gas_fee_rejects_malformed_chain_specific_data(
         build_artifacts: &BuildArtifacts,
         #[case] chain_specific_data: Value,
+        #[case] expected_error: &str,
     ) -> anyhow::Result<()> {
         let env = TestEnvBuilder::new(build_artifacts.clone())
             .await?
             .with_utxo_token()
             .await?;
 
-        let result = call_rbf_increase_gas_fee(&env, &Some(chain_specific_data)).await?;
-        assert!(result.into_result().is_err());
+        let err = call_rbf_increase_gas_fee(&env, &Some(chain_specific_data))
+            .await?
+            .into_result()
+            .expect_err("malformed data must be rejected")
+            .to_string();
+
+        assert!(err.contains(expected_error), "unexpected error: {err}");
 
         let forwarded: Option<Value> = env
             .utxo_connector
             .as_ref()
             .unwrap()
-            .view("get_last_withdraw_rbf_args")
+            .call_function("get_last_withdraw_rbf_args", ())
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(
             forwarded, None,
             "malformed data must not reach the connector"
@@ -129,16 +152,26 @@ mod tests {
             .with_utxo_token()
             .await?;
 
-        let result = call_rbf_increase_gas_fee_with_gas(&env, &None, Gas::from_tgas(150)).await?;
-        assert!(result.into_result().is_err());
+        let err = call_rbf_increase_gas_fee_with_gas(&env, &None, NearGas::from_tgas(150))
+            .await?
+            .into_result()
+            .expect_err("150 TGas must not be enough")
+            .to_string();
+
+        assert!(
+            err.contains("Exceeded the prepaid gas"),
+            "unexpected error: {err}"
+        );
 
         let forwarded: Option<Value> = env
             .utxo_connector
             .as_ref()
             .unwrap()
-            .view("get_last_withdraw_rbf_args")
+            .call_function("get_last_withdraw_rbf_args", ())
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert_eq!(forwarded, None, "the call must not reach the connector");
 
         Ok(())

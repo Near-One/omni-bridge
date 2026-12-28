@@ -11,8 +11,9 @@ crate-type = ["cdylib", "rlib"]
 [dev-dependencies]
 cargo-near-build.workspace = true
 near-sdk = { workspace = true, features = ["non-contract-usage", "legacy", "deterministic-account-ids"] }
-near-workspaces.workspace = true
-tokio.workspace = true
+near-api.workspace = true
+near-sandbox.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
 anyhow.workspace = true
 omni-types.workspace = true
 rstest.workspace = true

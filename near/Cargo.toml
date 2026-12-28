@@ -42,7 +42,8 @@ omni-utils = { git = "https://github.com/near-one/omni-utils", rev = "7ea4154c66
 omni-types = { path = "omni-types" }
 strum = "0.27.2"
 strum_macros = "0.27.1"
-near-workspaces = "0.22.2"
+near-api = "0.8.7"
+near-sandbox = "0.5.1"
 num_enum = "0.7.3"
 tokio = "1.40"
 anyhow = "1"

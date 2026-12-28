@@ -1,51 +1,60 @@
 #[cfg(test)]
 mod tests {
+    use near_api::{AccountId, Contract, NearToken};
     use near_sdk::{
         json_types::{U128, U64},
         serde_json::{self, json},
     };
-    use near_workspaces::types::NearToken;
     use rstest::rstest;
 
+    use crate::environment::Node;
     use crate::helpers::tests::{locker_wasm, mock_prover_wasm};
 
     struct TestEnv {
-        worker: near_workspaces::Worker<near_workspaces::network::Sandbox>,
-        bridge_contract: near_workspaces::Contract,
+        node: Node,
+        bridge_contract: Contract,
     }
 
     impl TestEnv {
         async fn new(locker_wasm: Vec<u8>, mock_prover_wasm: Vec<u8>) -> anyhow::Result<Self> {
-            let worker = near_workspaces::sandbox().await?;
+            let node = Node::start().await?;
 
-            let bridge_contract = worker.dev_deploy(&locker_wasm).await?;
+            let bridge_contract = node.deploy("bridge", &locker_wasm).await?;
 
             bridge_contract
-                .call("new")
-                .args_json(json!({
-                    "mpc_signer": "mpc.testnet",
-                    "nonce": U128(0),
-                    "wnear_account_id": "wnear.testnet",
-                }))
+                .call_function(
+                    "new",
+                    json!({
+                        "mpc_signer": "mpc.testnet",
+                        "nonce": U128(0),
+                        "wnear_account_id": "wnear.testnet",
+                    }),
+                )
+                .transaction()
                 .max_gas()
-                .transact()
+                .with_signer(bridge_contract.account_id().clone(), node.signer.clone())
+                .send_to(&node.network)
                 .await?
                 .into_result()?;
 
-            let prover = worker.dev_deploy(&mock_prover_wasm).await?;
+            let prover = node.deploy("prover", &mock_prover_wasm).await?;
             bridge_contract
-                .call("add_prover")
-                .args_json(json!({
-                    "chain": "Eth",
-                    "account_id": prover.id(),
-                }))
+                .call_function(
+                    "add_prover",
+                    json!({
+                        "chain": "Eth",
+                        "account_id": prover.account_id(),
+                    }),
+                )
+                .transaction()
                 .max_gas()
-                .transact()
+                .with_signer(bridge_contract.account_id().clone(), node.signer.clone())
+                .send_to(&node.network)
                 .await?
                 .into_result()?;
 
             Ok(Self {
-                worker,
+                node,
                 bridge_contract,
             })
         }
@@ -54,23 +63,11 @@ mod tests {
             &self,
             name: &str,
             near_amount: u128,
-        ) -> anyhow::Result<near_workspaces::Account> {
-            let account = self
-                .worker
-                .create_tla(
-                    name.parse().unwrap(),
-                    self.worker.generate_dev_account_credentials().1,
-                )
-                .await?
-                .unwrap();
-
-            if near_amount > 0 {
-                self.worker
-                    .root_account()?
-                    .transfer_near(account.id(), NearToken::from_near(near_amount))
-                    .await?
-                    .into_result()?;
-            }
+        ) -> anyhow::Result<AccountId> {
+            let account = self.node.create_account(name.parse().unwrap()).await?;
+            self.node
+                .send_near(&account, NearToken::from_near(near_amount))
+                .await?;
 
             Ok(account)
         }
@@ -87,74 +84,89 @@ mod tests {
         // Set a short waiting period for testing (1 second in nanoseconds)
 
         env.bridge_contract
-            .call("set_relayer_config")
-            .args_json(json!({
-                "stake_required": U128(1_000 * 10u128.pow(24)),
-                "waiting_period_ns": U64(1_000_000_000),
-            }))
+            .call_function(
+                "set_relayer_config",
+                json!({
+                    "stake_required": U128(1_000 * 10u128.pow(24)),
+                    "waiting_period_ns": U64(1_000_000_000),
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(
+                env.bridge_contract.account_id().clone(),
+                env.node.signer.clone(),
+            )
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         let applicant = env.create_funded_account("applicant", 2000).await?;
 
         // Apply
-        let result = applicant
-            .call(env.bridge_contract.id(), "apply_for_trusted_relayer")
+        let result = env
+            .bridge_contract
+            .call_function("apply_for_trusted_relayer", ())
+            .transaction()
             .deposit(NearToken::from_near(1000))
             .max_gas()
-            .transact()
+            .with_signer(applicant.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?;
         result.into_result()?;
 
         // Verify application exists
         let application: Option<serde_json::Value> = env
             .bridge_contract
-            .view("get_relayer_application")
-            .args_json(json!({"account_id": applicant.id()}))
+            .call_function("get_relayer_application", json!({"account_id": applicant}))
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert!(application.is_some());
 
         // Before waiting period, relayer should not be trusted
         let is_trusted: bool = env
             .bridge_contract
-            .view("is_trusted_relayer")
-            .args_json(json!({"account_id": applicant.id()}))
+            .call_function("is_trusted_relayer", json!({"account_id": applicant}))
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert!(!is_trusted);
 
         // Fast forward past waiting period
-        env.worker.fast_forward(100).await?;
+        env.node.sandbox.fast_forward(100).await?;
 
         // After waiting period, relayer should be trusted
         let is_trusted: bool = env
             .bridge_contract
-            .view("is_trusted_relayer")
-            .args_json(json!({"account_id": applicant.id()}))
+            .call_function("is_trusted_relayer", json!({"account_id": applicant}))
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert!(is_trusted);
 
         // Verify stake is stored
         let stake: Option<U128> = env
             .bridge_contract
-            .view("get_relayer_stake")
-            .args_json(json!({"account_id": applicant.id()}))
+            .call_function("get_relayer_stake", json!({"account_id": applicant}))
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert!(stake.is_some());
         assert!(stake.unwrap().0 >= 1_000 * 10u128.pow(24));
 
         // Verify application is no longer pending
         let application: Option<serde_json::Value> = env
             .bridge_contract
-            .view("get_relayer_application")
-            .args_json(json!({"account_id": applicant.id()}))
+            .call_function("get_relayer_application", json!({"account_id": applicant}))
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert!(application.is_none());
 
         Ok(())
@@ -171,14 +183,23 @@ mod tests {
         let applicant = env.create_funded_account("applicant", 2000).await?;
 
         // Apply with insufficient stake (999 NEAR)
-        let result = applicant
-            .call(env.bridge_contract.id(), "apply_for_trusted_relayer")
+        let err = env
+            .bridge_contract
+            .call_function("apply_for_trusted_relayer", ())
+            .transaction()
             .deposit(NearToken::from_near(999))
             .max_gas()
-            .transact()
-            .await?;
+            .with_signer(applicant.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
+            .await?
+            .into_result()
+            .expect_err("the stake is too low")
+            .to_string();
 
-        assert!(result.into_result().is_err());
+        assert!(
+            err.contains("Insufficient stake for relayer application"),
+            "unexpected error: {err}"
+        );
 
         Ok(())
     }
@@ -194,21 +215,24 @@ mod tests {
         let applicant = env.create_funded_account("applicant", 2000).await?;
 
         // Apply
-        applicant
-            .call(env.bridge_contract.id(), "apply_for_trusted_relayer")
+        env.bridge_contract
+            .call_function("apply_for_trusted_relayer", ())
+            .transaction()
             .deposit(NearToken::from_near(1000))
             .max_gas()
-            .transact()
+            .with_signer(applicant.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         // Relayer should not be trusted before waiting period elapses
         let is_trusted: bool = env
             .bridge_contract
-            .view("is_trusted_relayer")
-            .args_json(json!({"account_id": applicant.id()}))
+            .call_function("is_trusted_relayer", json!({"account_id": applicant}))
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert!(!is_trusted);
 
         Ok(())
@@ -224,18 +248,20 @@ mod tests {
 
         let applicant = env.create_funded_account("applicant", 2000).await?;
 
-        let balance_before = applicant.view_account().await?.balance;
+        let balance_before = env.node.balance(&applicant).await?;
 
         // Apply
-        applicant
-            .call(env.bridge_contract.id(), "apply_for_trusted_relayer")
+        env.bridge_contract
+            .call_function("apply_for_trusted_relayer", ())
+            .transaction()
             .deposit(NearToken::from_near(1000))
             .max_gas()
-            .transact()
+            .with_signer(applicant.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
-        let balance_after_apply = applicant.view_account().await?.balance;
+        let balance_after_apply = env.node.balance(&applicant).await?;
         assert!(
             balance_before.as_yoctonear() - balance_after_apply.as_yoctonear()
                 >= NearToken::from_near(1000).as_yoctonear()
@@ -244,39 +270,51 @@ mod tests {
         // Create a separate DAO account and grant it the DAO role
         let dao_account = env.create_funded_account("dao-account", 10).await?;
         env.bridge_contract
-            .call("acl_grant_role")
-            .args_json(json!({
-                "role": "DAO",
-                "account_id": dao_account.id(),
-            }))
+            .call_function(
+                "acl_grant_role",
+                json!({
+                    "role": "DAO",
+                    "account_id": dao_account,
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(
+                env.bridge_contract.account_id().clone(),
+                env.node.signer.clone(),
+            )
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         // DAO rejects
-        let dao_balance_before_reject = dao_account.view_account().await?.balance;
-        dao_account
-            .call(env.bridge_contract.id(), "reject_relayer_application")
-            .args_json(json!({"account_id": applicant.id()}))
+        let dao_balance_before_reject = env.node.balance(&dao_account).await?;
+        env.bridge_contract
+            .call_function(
+                "reject_relayer_application",
+                json!({"account_id": applicant}),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(dao_account.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         // Verify application is removed
         let application: Option<serde_json::Value> = env
             .bridge_contract
-            .view("get_relayer_application")
-            .args_json(json!({"account_id": applicant.id()}))
+            .call_function("get_relayer_application", json!({"account_id": applicant}))
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert!(application.is_none());
 
         // Verify stake was NOT returned to applicant (goes to DAO/relayer manager).
         // The applicant's balance may increase slightly due to protocol rewards,
         // so we check that the bulk of the stake (1000 NEAR) was not refunded.
-        let balance_after_reject = applicant.view_account().await?.balance;
+        let balance_after_reject = env.node.balance(&applicant).await?;
         assert!(
             balance_before.as_yoctonear() - balance_after_reject.as_yoctonear()
                 >= NearToken::from_near(999).as_yoctonear(),
@@ -284,7 +322,7 @@ mod tests {
         );
 
         // Verify stake was transferred to DAO account
-        let dao_balance_after_reject = dao_account.view_account().await?.balance;
+        let dao_balance_after_reject = env.node.balance(&dao_account).await?;
         assert!(dao_balance_after_reject.as_yoctonear() > dao_balance_before_reject.as_yoctonear());
 
         Ok(())
@@ -300,69 +338,83 @@ mod tests {
 
         // Set a short waiting period
         env.bridge_contract
-            .call("set_relayer_config")
-            .args_json(json!({
-                "stake_required": U128(1_000 * 10u128.pow(24)),
-                "waiting_period_ns": U64(1_000_000_000),
-            }))
+            .call_function(
+                "set_relayer_config",
+                json!({
+                    "stake_required": U128(1_000 * 10u128.pow(24)),
+                    "waiting_period_ns": U64(1_000_000_000),
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(
+                env.bridge_contract.account_id().clone(),
+                env.node.signer.clone(),
+            )
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         let applicant = env.create_funded_account("applicant", 2000).await?;
 
         // Apply
-        applicant
-            .call(env.bridge_contract.id(), "apply_for_trusted_relayer")
+        env.bridge_contract
+            .call_function("apply_for_trusted_relayer", ())
+            .transaction()
             .deposit(NearToken::from_near(1000))
             .max_gas()
-            .transact()
+            .with_signer(applicant.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         // Wait past activation period
-        env.worker.fast_forward(100).await?;
+        env.node.sandbox.fast_forward(100).await?;
 
         // Verify relayer is now trusted
         let is_trusted: bool = env
             .bridge_contract
-            .view("is_trusted_relayer")
-            .args_json(json!({"account_id": applicant.id()}))
+            .call_function("is_trusted_relayer", json!({"account_id": applicant}))
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert!(is_trusted);
 
-        let balance_before_resign = applicant.view_account().await?.balance;
+        let balance_before_resign = env.node.balance(&applicant).await?;
 
         // Resign
-        applicant
-            .call(env.bridge_contract.id(), "resign_trusted_relayer")
+        env.bridge_contract
+            .call_function("resign_trusted_relayer", ())
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(applicant.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         // Verify relayer is no longer trusted
         let is_trusted: bool = env
             .bridge_contract
-            .view("is_trusted_relayer")
-            .args_json(json!({"account_id": applicant.id()}))
+            .call_function("is_trusted_relayer", json!({"account_id": applicant}))
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert!(!is_trusted);
 
         // Verify NEAR was returned
-        let balance_after_resign = applicant.view_account().await?.balance;
+        let balance_after_resign = env.node.balance(&applicant).await?;
         assert!(balance_after_resign.as_yoctonear() > balance_before_resign.as_yoctonear());
 
         // Verify stake is removed
         let stake: Option<U128> = env
             .bridge_contract
-            .view("get_relayer_stake")
-            .args_json(json!({"account_id": applicant.id()}))
+            .call_function("get_relayer_stake", json!({"account_id": applicant}))
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert!(stake.is_none());
 
         Ok(())
@@ -379,30 +431,42 @@ mod tests {
         let applicant = env.create_funded_account("applicant", 2000).await?;
 
         // Apply
-        applicant
-            .call(env.bridge_contract.id(), "apply_for_trusted_relayer")
+        env.bridge_contract
+            .call_function("apply_for_trusted_relayer", ())
+            .transaction()
             .deposit(NearToken::from_near(1000))
             .max_gas()
-            .transact()
+            .with_signer(applicant.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         // Try to resign before activation (should fail)
-        let result = applicant
-            .call(env.bridge_contract.id(), "resign_trusted_relayer")
+        let err = env
+            .bridge_contract
+            .call_function("resign_trusted_relayer", ())
+            .transaction()
             .max_gas()
-            .transact()
-            .await?;
+            .with_signer(applicant.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
+            .await?
+            .into_result()
+            .expect_err("the relayer is not active yet")
+            .to_string();
 
-        assert!(result.into_result().is_err());
+        assert!(
+            err.contains("Relayer is not active yet"),
+            "unexpected error: {err}"
+        );
 
         // Verify the relayer application still exists
         let application: Option<serde_json::Value> = env
             .bridge_contract
-            .view("get_relayer_application")
-            .args_json(json!({"account_id": applicant.id()}))
+            .call_function("get_relayer_application", json!({"account_id": applicant}))
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert!(application.is_some());
 
         Ok(())
@@ -418,73 +482,95 @@ mod tests {
 
         // Set a short waiting period
         env.bridge_contract
-            .call("set_relayer_config")
-            .args_json(json!({
-                "stake_required": U128(1_000 * 10u128.pow(24)),
-                "waiting_period_ns": U64(1_000_000_000),
-            }))
+            .call_function(
+                "set_relayer_config",
+                json!({
+                    "stake_required": U128(1_000 * 10u128.pow(24)),
+                    "waiting_period_ns": U64(1_000_000_000),
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(
+                env.bridge_contract.account_id().clone(),
+                env.node.signer.clone(),
+            )
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         let applicant = env.create_funded_account("applicant", 2000).await?;
 
         // Apply
-        applicant
-            .call(env.bridge_contract.id(), "apply_for_trusted_relayer")
+        env.bridge_contract
+            .call_function("apply_for_trusted_relayer", ())
+            .transaction()
             .deposit(NearToken::from_near(1000))
             .max_gas()
-            .transact()
+            .with_signer(applicant.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         // Wait past activation period
-        env.worker.fast_forward(100).await?;
+        env.node.sandbox.fast_forward(100).await?;
 
         // Verify relayer is now trusted
         let is_trusted: bool = env
             .bridge_contract
-            .view("is_trusted_relayer")
-            .args_json(json!({"account_id": applicant.id()}))
+            .call_function("is_trusted_relayer", json!({"account_id": applicant}))
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert!(is_trusted);
 
         // Create a DAO account and grant it the DAO role
         let dao_account = env.create_funded_account("dao-account", 10).await?;
         env.bridge_contract
-            .call("acl_grant_role")
-            .args_json(json!({
-                "role": "DAO",
-                "account_id": dao_account.id(),
-            }))
+            .call_function(
+                "acl_grant_role",
+                json!({
+                    "role": "DAO",
+                    "account_id": dao_account,
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(
+                env.bridge_contract.account_id().clone(),
+                env.node.signer.clone(),
+            )
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         // DAO revokes active relayer
-        let dao_balance_before = dao_account.view_account().await?.balance;
-        dao_account
-            .call(env.bridge_contract.id(), "reject_relayer_application")
-            .args_json(json!({"account_id": applicant.id()}))
+        let dao_balance_before = env.node.balance(&dao_account).await?;
+        env.bridge_contract
+            .call_function(
+                "reject_relayer_application",
+                json!({"account_id": applicant}),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(dao_account.clone(), env.node.signer.clone())
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         // Verify relayer is no longer trusted
         let is_trusted: bool = env
             .bridge_contract
-            .view("is_trusted_relayer")
-            .args_json(json!({"account_id": applicant.id()}))
+            .call_function("is_trusted_relayer", json!({"account_id": applicant}))
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         assert!(!is_trusted);
 
         // Verify stake was transferred to DAO account
-        let dao_balance_after = dao_account.view_account().await?.balance;
+        let dao_balance_after = env.node.balance(&dao_account).await?;
         assert!(dao_balance_after.as_yoctonear() > dao_balance_before.as_yoctonear());
 
         Ok(())
@@ -501,31 +587,42 @@ mod tests {
         // Verify defaults
         let config: serde_json::Value = env
             .bridge_contract
-            .view("get_relayer_config")
+            .call_function("get_relayer_config", ())
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         let default_stake = (1_000u128 * 10u128.pow(24)).to_string();
         assert_eq!(config["stake_required"], json!(default_stake));
         assert_eq!(config["waiting_period_ns"], json!(U64(604_800_000_000_000)));
 
         // DAO updates config
         env.bridge_contract
-            .call("set_relayer_config")
-            .args_json(json!({
-                "stake_required": U128(500 * 10u128.pow(24)),
-                "waiting_period_ns": U64(86_400_000_000_000),
-            }))
+            .call_function(
+                "set_relayer_config",
+                json!({
+                    "stake_required": U128(500 * 10u128.pow(24)),
+                    "waiting_period_ns": U64(86_400_000_000_000),
+                }),
+            )
+            .transaction()
             .max_gas()
-            .transact()
+            .with_signer(
+                env.bridge_contract.account_id().clone(),
+                env.node.signer.clone(),
+            )
+            .send_to(&env.node.network)
             .await?
             .into_result()?;
 
         // Verify updated
         let config: serde_json::Value = env
             .bridge_contract
-            .view("get_relayer_config")
+            .call_function("get_relayer_config", ())
+            .read_only()
+            .fetch_from(&env.node.network)
             .await?
-            .json()?;
+            .data;
         let updated_stake = (500u128 * 10u128.pow(24)).to_string();
         assert_eq!(config["stake_required"], json!(updated_stake));
         assert_eq!(config["waiting_period_ns"], json!(U64(86_400_000_000_000)));
